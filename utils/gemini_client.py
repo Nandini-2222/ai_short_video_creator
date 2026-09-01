@@ -1,23 +1,14 @@
 import time
-
-from google import genai
-from utils.config import GEMINI_API_KEY
+import requests
 
 # ==========================================================
-# GEMINI CLIENT
+# LOCAL AI CONFIGURATION
 # ==========================================================
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+OLLAMA_URL = "http://localhost:11434/api/generate"
 
-# ==========================================================
-# AVAILABLE MODELS (Priority Order)
-# ==========================================================
-
-MODELS = [
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-flash-latest",
-]
+# Local open-source model
+MODEL = "qwen3:8b"
 
 # ==========================================================
 # GENERATE CONTENT
@@ -27,36 +18,49 @@ def generate(prompt, retries=3):
 
     last_error = None
 
-    for model in MODELS:
+    for attempt in range(retries):
 
-        for attempt in range(retries):
+        try:
 
-            try:
+            response = requests.post(
+                OLLAMA_URL,
+                json={
+                    "model": MODEL,
+                    "prompt": prompt,
+                    "stream": False,
+                },
+                timeout=300,
+            )
 
-                response = client.models.generate_content(
-                    model=model,
-                    contents=prompt
-                )
+            response.raise_for_status()
 
-                if response and response.text:
-                    return response.text.strip()
+            data = response.json()
 
-                raise Exception("Empty response received.")
+            text = data.get("response", "")
 
-            except Exception as e:
+            if text:
 
-                last_error = e
+                return text.strip()
 
-                print(
-                    f"[Gemini] Model: {model} | "
-                    f"Attempt: {attempt + 1}/{retries} | "
-                    f"Error: {e}"
-                )
+            raise Exception(
+                "Empty response received from local model."
+            )
 
-                time.sleep(2)
+        except Exception as e:
 
-        print(f"❌ Switching to next model...\n")
+            last_error = e
+
+            print(
+                f"[Local AI] "
+                f"Model: {MODEL} | "
+                f"Attempt: {attempt + 1}/{retries} | "
+                f"Error: {e}"
+            )
+
+            time.sleep(2)
 
     raise Exception(
-        f"All Gemini models failed.\n\nLast Error:\n{last_error}"
+        f"Local AI model failed after {retries} attempts.\n\n"
+        f"Model: {MODEL}\n"
+        f"Last Error:\n{last_error}"
     )

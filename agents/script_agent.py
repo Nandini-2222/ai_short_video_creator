@@ -1,7 +1,6 @@
 import re
 
-from utils.gemini_client import generate
-
+from utils.ai_client import generate
 
 def _count_narration_words(script):
     """
@@ -1050,7 +1049,7 @@ Do not add notes outside the script.
 
             return (
                 "# Script Generation Error\n\n"
-                "Gemini returned an empty script."
+                "Local AI model returned an empty script."
             )
                 # ==========================================================
         # NARRATION WORD COUNT VALIDATION

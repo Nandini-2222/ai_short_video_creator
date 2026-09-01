@@ -2,47 +2,51 @@ import streamlit as st
 
 from agents.research_agent import research_topic
 
-from database.database import save_project
-
 from database.session import (
     save_topic,
     save_research,
-    save_project_id,
     get_topic,
 )
 
 
+# ==========================================================
+# RESEARCH PAGE
+# ==========================================================
+
 def show_research():
 
-    st.title("🔍 AI Research Agent")
+    st.title("🔬 AI Research Agent")
 
     st.caption(
-        "Generate detailed research reports powered by AI + Live Web Search"
+        "Generate detailed research reports powered by "
+        "AI + Live Web Search"
     )
 
-    # ==================================================
-    # LOAD TOPIC
-    # ==================================================
+    # ======================================================
+    # LOAD SELECTED TOPIC
+    # ======================================================
 
     saved_topic = get_topic()
 
     topic = st.text_input(
         "Enter Topic",
-        value=saved_topic,
-        placeholder="Example: AI Teachers, Tesla Robot, iPhone 18...",
+        value=saved_topic or "",
+        placeholder=(
+            "Example: AI Teachers, Tesla Robot, GTA 6..."
+        ),
     )
 
     if saved_topic:
 
         st.success(
-            "✅ Topic imported successfully from Trending page."
+            "✅ Topic imported from Trending."
         )
 
     st.markdown("---")
 
-    # ==================================================
-    # RESEARCH BUTTON
-    # ==================================================
+    # ======================================================
+    # GENERATE RESEARCH
+    # ======================================================
 
     if st.button(
         "🚀 Generate Research Report",
@@ -50,7 +54,9 @@ def show_research():
         type="primary",
     ):
 
-        if topic.strip() == "":
+        topic = topic.strip()
+
+        if not topic:
 
             st.warning(
                 "Please enter a topic."
@@ -58,26 +64,33 @@ def show_research():
 
             return
 
-        # ==================================================
+        # --------------------------------------------------
         # SAVE TOPIC
-        # ==================================================
+        # --------------------------------------------------
 
-        save_topic(
-            topic.strip()
-        )
+        try:
 
-        # ==================================================
-        # GENERATE RESEARCH
-        # ==================================================
+            save_topic(topic)
+
+        except Exception as e:
+
+            st.warning(
+                f"Could not save topic: {e}"
+            )
+
+        # --------------------------------------------------
+        # RESEARCH
+        # --------------------------------------------------
 
         with st.spinner(
-            "🔎 Researching latest information from the web..."
+            "🔎 Researching the latest information "
+            "from the web..."
         ):
 
             try:
 
-                summary = research_topic(
-                    topic.strip()
+                report = research_topic(
+                    topic
                 )
 
             except Exception as e:
@@ -90,73 +103,162 @@ def show_research():
 
                 return
 
-        # ==================================================
-        # VALIDATE RESULT
-        # ==================================================
+        # --------------------------------------------------
+        # VALIDATE
+        # --------------------------------------------------
 
-        if not summary:
+        if not report:
 
             st.error(
-                "❌ Research Agent returned an empty report."
+                "No research report was generated."
             )
 
             return
 
-        # ==================================================
-        # SAVE TO SESSION
-        # ==================================================
+        report = str(
+            report
+        ).strip()
 
-        save_research(
-            summary
-        )
+        if not report:
 
-        # ==================================================
-        # SAVE PROJECT
-        # ==================================================
+            st.error(
+                "The research report is empty."
+            )
 
-        project_id = save_project(
-            topic.strip(),
-            summary,
-        )
+            return
 
-        save_project_id(
-            project_id
-        )
+        # --------------------------------------------------
+        # SAVE RESEARCH
+        # --------------------------------------------------
 
-        # ==================================================
-        # SUCCESS
-        # ==================================================
+        try:
 
-        st.success(
-            f"✅ Research saved to Project #{project_id}"
-        )
+            save_research(
+                report
+            )
+
+            st.success(
+                "✅ Research completed and saved."
+            )
+
+        except Exception as e:
+
+            st.warning(
+                f"Research generated, but could not "
+                f"be saved: {e}"
+            )
+
+        # --------------------------------------------------
+        # SESSION STATE
+        # --------------------------------------------------
+
+        st.session_state[
+            "research_report"
+        ] = report
+
+        st.session_state[
+            "research_topic"
+        ] = topic
+
+    # ======================================================
+    # LOAD REPORT
+    # ======================================================
+
+    report = st.session_state.get(
+        "research_report",
+        "",
+    )
+
+    if not report:
 
         st.info(
-            f"📌 Research Topic: {topic.strip()}"
+            "Enter a topic and click "
+            "**Generate Research Report**."
         )
 
-        # ==================================================
-        # REPORT
-        # ==================================================
+        return
 
-        st.markdown(
-            "## 📄 Research Report"
+    # ======================================================
+    # REPORT TOPIC
+    # ======================================================
+
+    research_topic_name = (
+        st.session_state.get(
+            "research_topic",
+            topic,
+        )
+    )
+
+    # ======================================================
+    # REPORT HEADER
+    # ======================================================
+
+    st.markdown("---")
+
+    st.subheader(
+        f"📚 Research: {research_topic_name}"
+    )
+
+    # ======================================================
+    # REPORT ACTIONS
+    # ======================================================
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+
+        if st.button(
+            "🔄 Research Again",
+            use_container_width=True,
+        ):
+
+            st.session_state.pop(
+                "research_report",
+                None,
+            )
+
+            st.rerun()
+
+    with col2:
+
+        safe_filename = (
+            research_topic_name
+            .replace(" ", "_")
+            .replace("/", "_")
+            .replace("\\", "_")
         )
 
-        st.markdown(
-            summary
+        safe_filename = (
+            safe_filename[:60]
+            or "research"
         )
-
-        # ==================================================
-        # DOWNLOAD
-        # ==================================================
 
         st.download_button(
-            label="💾 Download Research",
-            data=summary,
-            file_name=(
-                f"{topic.strip().replace(' ', '_')}_research.md"
-            ),
-            mime="text/markdown",
+            "⬇️ Download Report",
+            data=report,
+            file_name=f"{safe_filename}_research.txt",
+            mime="text/plain",
             use_container_width=True,
         )
+
+    st.markdown("---")
+
+    # ======================================================
+    # REPORT DISPLAY
+    # ======================================================
+
+    st.markdown(
+        report
+    )
+
+    # ======================================================
+    # REPORT END
+    # ======================================================
+
+    st.markdown("---")
+
+    st.caption(
+        "Research generated from live web sources. "
+        "Always verify important claims against the "
+        "original sources before publishing."
+    )

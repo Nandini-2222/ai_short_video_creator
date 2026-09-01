@@ -39,4 +39,5 @@ exports/pdf/
 exports/docx/
 
 # Testing
-.pytest_cache/
+.pytest_cache/views/story_planner_backup.py
+views/story_planner_backup.py

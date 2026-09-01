@@ -1,5 +1,4 @@
-from utils.gemini_client import generate
-
+from utils.ai_client import generate
 
 def generate_seo(script):
     """
@@ -858,7 +857,7 @@ Do not explain your reasoning.
         if not response:
             return (
                 "# SEO Generation Error\n\n"
-                "Gemini returned an empty SEO package."
+                "Local AI model returned an empty SEO package."
             )
 
         return response

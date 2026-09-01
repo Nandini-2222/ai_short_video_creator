@@ -1,8 +1,35 @@
 import os
+
 from dotenv import load_dotenv
 
-# Load .env file
+
+# ==========================================================
+# LOAD ENVIRONMENT VARIABLES
+# ==========================================================
+
 load_dotenv()
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+
+# ==========================================================
+# TAVILY
+# ==========================================================
+
+TAVILY_API_KEY = os.getenv(
+    "TAVILY_API_KEY"
+)
+
+
+# ==========================================================
+# LOCAL OPEN-SOURCE MODEL
+# ==========================================================
+
+LOCAL_MODEL = os.getenv(
+    "LOCAL_MODEL",
+    "qwen2.5:7b"
+)
+
+
+OLLAMA_URL = os.getenv(
+    "OLLAMA_URL",
+    "http://localhost:11434/api/generate"
+)
