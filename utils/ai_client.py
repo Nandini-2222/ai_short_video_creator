@@ -1,4 +1,15 @@
+"""
+Local AI client for Ollama.
+
+Provides separate generation helpers for:
+- Normal agents
+- Trending agent
+- Research agent
+- Story Planner agent
+"""
+
 import time
+
 import requests
 
 from utils.config import (
@@ -11,23 +22,32 @@ from utils.config import (
 # MODEL SETTINGS
 # ==========================================================
 
-REQUEST_TIMEOUT = 180
+# Keep the timeout reasonable so the UI does not appear frozen.
+REQUEST_TIMEOUT = 60
+
 DEFAULT_RETRIES = 1
+
 
 # Normal agents
 DEFAULT_NUM_PREDICT = 1200
+
 
 # Trending
 TRENDING_MODEL = "qwen2.5:3b"
 TRENDING_NUM_PREDICT = 220
 
+
 # Research
 RESEARCH_MODEL = "qwen2.5:3b"
 RESEARCH_NUM_PREDICT = 900
 
+
 # Story Planner
+#
+# Story Planner does not need a huge response.
+# Keeping this smaller makes Qwen considerably faster on CPU.
 STORY_MODEL = "qwen2.5:3b"
-STORY_NUM_PREDICT = 900
+STORY_NUM_PREDICT = 500
 
 
 # ==========================================================
@@ -42,6 +62,9 @@ def generate_local(
     model=None,
     num_ctx=4096,
 ):
+    """
+    Generate text using a local Ollama model.
+    """
 
     if not prompt or not str(prompt).strip():
         raise ValueError(
@@ -53,11 +76,9 @@ def generate_local(
     last_error = None
 
     for attempt in range(retries):
-
         start_time = time.time()
 
         try:
-
             print(
                 f"[AI CLIENT] Model: "
                 f"{selected_model}"
@@ -84,21 +105,17 @@ def generate_local(
             )
 
             response = requests.post(
-
                 OLLAMA_URL,
-
                 json={
                     "model": selected_model,
                     "prompt": prompt,
                     "stream": False,
-
                     "options": {
                         "temperature": temperature,
                         "num_predict": num_predict,
                         "num_ctx": num_ctx,
                     },
                 },
-
                 timeout=REQUEST_TIMEOUT,
             )
 
@@ -111,9 +128,7 @@ def generate_local(
                 "",
             )
 
-            elapsed = (
-                time.time() - start_time
-            )
+            elapsed = time.time() - start_time
 
             print(
                 f"[AI CLIENT] Generation completed "
@@ -121,7 +136,6 @@ def generate_local(
             )
 
             if not text or not text.strip():
-
                 raise Exception(
                     "Local model returned "
                     "an empty response."
@@ -138,9 +152,7 @@ def generate_local(
 
             last_error = e
 
-            elapsed = (
-                time.time() - start_time
-            )
+            elapsed = time.time() - start_time
 
             print(
                 f"[AI CLIENT] Request timed out "
@@ -184,6 +196,7 @@ def generate_local(
                 f"Generation error: {e}"
             )
 
+        # Retry only if another attempt is configured.
         if attempt < retries - 1:
 
             print(
@@ -208,6 +221,9 @@ def generate(
     prompt,
     retries=DEFAULT_RETRIES,
 ):
+    """
+    Normal local AI generation.
+    """
 
     print(
         "\n"
@@ -232,6 +248,9 @@ def generate_trending(
     prompt,
     retries=DEFAULT_RETRIES,
 ):
+    """
+    AI generation used by the Trending agent.
+    """
 
     print(
         "\n"
@@ -261,6 +280,9 @@ def generate_research(
     prompt,
     retries=DEFAULT_RETRIES,
 ):
+    """
+    AI generation used by the Research agent.
+    """
 
     print(
         "\n"
@@ -295,6 +317,18 @@ def generate_story(
     prompt,
     retries=DEFAULT_RETRIES,
 ):
+    """
+    AI generation used by the Story Planner.
+
+    Story Planner intentionally uses:
+    - Qwen 2.5 3B
+    - smaller output
+    - smaller context
+
+    This is important for CPU-only systems where
+    a 900-token / 4096-context generation can take
+    several minutes.
+    """
 
     print(
         "\n"
@@ -317,5 +351,5 @@ def generate_story(
         num_predict=STORY_NUM_PREDICT,
         temperature=0.2,
         model=STORY_MODEL,
-        num_ctx=4096,
+        num_ctx=2048,
     )

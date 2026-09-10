@@ -1,15 +1,27 @@
+"""
+Streamlit view for the YouTube SEO Optimizer.
+
+This view:
+- Loads the generated production script.
+- Calls agents.seo_agent.generate_seo().
+- Saves the generated SEO package.
+- Calculates reliable statistics from the Markdown package.
+- Keeps the UI independent from Ollama/Gemini/Tavily.
+"""
+
+from __future__ import annotations
+
 import re
+
 import streamlit as st
 
 from agents.seo_agent import generate_seo
-
 from database.session import (
     get_script,
     get_seo,
     save_seo,
     get_project_id,
 )
-
 from database.database import update_seo
 
 
@@ -17,71 +29,93 @@ from database.database import update_seo
 # SEO STATISTICS HELPERS
 # ==========================================================
 
-def count_section_items(text, heading):
-    """
-    Count numbered items under a Markdown heading.
-    """
-
+def _section(text: str, heading: str) -> str:
+    """Return the content belonging to one Markdown H1 section."""
     if not text:
+        return ""
+
+    clean_heading = re.sub(r"^[^A-Za-z0-9]+", "", heading).strip()
+    pattern = rf"(?ims)^#\s+(?:[^A-Za-z0-9\n]+\s*)?{re.escape(clean_heading)}\s*$\s*(.*?)(?=^#\s+|\Z)"
+    match = re.search(pattern, text)
+    return match.group(1).strip() if match else ""
+
+
+def count_section_items(text: str, heading: str) -> int:
+    """Count numbered Markdown items in a named section."""
+    section = _section(text, heading)
+    if not section:
         return 0
 
-    pattern = rf"{re.escape(heading)}.*?(?=\n#|\Z)"
-
-    match = re.search(
-        pattern,
-        text,
-        flags=re.DOTALL | re.IGNORECASE,
+    return len(
+        re.findall(
+            r"(?m)^\s*\d+\.\s+",
+            section,
+        )
     )
 
-    if not match:
-        return 0
 
-    section = match.group(0)
-
-    numbered_items = re.findall(
-        r"^\s*\d+\.",
-        section,
-        flags=re.MULTILINE,
-    )
-
-    return len(numbered_items)
-
-
-def count_trending_hashtags(text):
+def count_hashtags(text: str) -> int:
     """
-    Count hashtags only inside the
-    'Trending Hashtags' section.
+    Count hashtags only in the Trending Hashtags section.
 
-    This prevents hashtags from Instagram,
-    Shorts, Facebook, X, etc. being counted.
+    Hashtags appearing in Instagram, Shorts, Facebook, etc. are
+    deliberately excluded.
     """
+    section = _section(text, "🔥 Trending Hashtags")
+    if not section:
+        # Fallback for a renderer that strips the emoji.
+        section = _section(text, "Trending Hashtags")
 
-    if not text:
+    if not section:
         return 0
 
-    pattern = (
-        r"#\s*🔥?\s*Trending Hashtags"
-        r".*?"
-        r"(?=\n#|\Z)"
+    return len(
+        re.findall(
+            r"(?<![\w#])#[A-Za-z][A-Za-z0-9_]*",
+            section,
+        )
     )
 
-    match = re.search(
-        pattern,
-        text,
-        flags=re.DOTALL | re.IGNORECASE,
-    )
 
-    if not match:
+def count_youtube_tags(text: str) -> int:
+    """
+    Count comma-separated YouTube tags in the YouTube Tags section.
+
+    This matches the SEO agent's actual output format rather than
+    looking for numbered Markdown items.
+    """
+    section = _section(text, "🏷 YouTube Tags")
+    if not section:
+        section = _section(text, "YouTube Tags")
+
+    if not section:
         return 0
 
-    section = match.group(0)
+    # Remove explanatory/formatting lines if present.
+    section = re.sub(r"\*.*?\*", "", section, flags=re.DOTALL)
+    section = section.replace("\n", " ")
 
-    hashtags = re.findall(
-        r"(?<!\w)#\w+",
-        section,
+    tags = [
+        tag.strip(" `")
+        for tag in section.split(",")
+        if tag.strip(" `")
+    ]
+
+    return len(tags)
+
+
+def count_keywords(text: str) -> int:
+    """Count secondary + long-tail keywords."""
+    return (
+        count_section_items(text, "📈 Secondary Keywords")
+        + count_section_items(text, "Secondary Keywords")
+        + count_section_items(text, "🚀 Long Tail Keywords")
+        + count_section_items(text, "Long Tail Keywords")
     )
 
-    return len(hashtags)
+
+def _display_count(label: str, value: int) -> str:
+    return str(max(0, int(value)))
 
 
 # ==========================================================
@@ -89,7 +123,6 @@ def count_trending_hashtags(text):
 # ==========================================================
 
 def show_seo():
-
     st.title("🚀 AI YouTube SEO Optimizer")
 
     # ======================================================
@@ -99,11 +132,7 @@ def show_seo():
     script = get_script()
 
     if not script:
-
-        st.warning(
-            "⚠ Please generate a Script first."
-        )
-
+        st.warning("⚠ Please generate a Script first.")
         return
 
     saved_seo = get_seo()
@@ -112,10 +141,7 @@ def show_seo():
     # HEADER
     # ======================================================
 
-    st.success(
-        "✅ Script Loaded Successfully"
-    )
-
+    st.success("✅ Script Loaded Successfully")
     st.progress(0.80)
 
     st.info(
@@ -140,11 +166,7 @@ def show_seo():
     # SCRIPT PREVIEW
     # ======================================================
 
-    with st.expander(
-        "📖 Preview Generated Script",
-        expanded=False,
-    ):
-
+    with st.expander("📖 Preview Generated Script", expanded=False):
         st.markdown(script)
 
     st.divider()
@@ -156,7 +178,6 @@ def show_seo():
     col1, col2 = st.columns(2)
 
     with col1:
-
         st.success(
             """
 ### SEO Package Includes
@@ -189,6 +210,22 @@ def show_seo():
 
 ✅ Shorts Caption
 
+✅ Instagram Caption
+
+✅ Twitter/X Post
+
+✅ LinkedIn Post
+
+✅ Facebook Caption
+
+✅ YouTube Chapters
+
+✅ End Screen Strategy
+
+✅ Cards Strategy
+
+✅ Upload Timing Recommendation
+
 ✅ Upload Checklist
 
 ✅ SEO Quality Assessment
@@ -196,7 +233,6 @@ def show_seo():
         )
 
     with col2:
-
         st.info(
             """
 ### Optimization Goals
@@ -226,74 +262,57 @@ def show_seo():
         use_container_width=True,
         type="primary",
     ):
-
-        with st.spinner(
-            "🧠 Optimizing your video for YouTube..."
-        ):
-
+        with st.spinner("🧠 Building your YouTube SEO package..."):
             try:
-
-                seo = generate_seo(
-                    script
-                )
-
-            except Exception as e:
-
+                seo = generate_seo(script)
+            except Exception as exc:
                 st.error(
-                    f"🚨 SEO generation failed.\n\n{e}"
+                    "🚨 SEO generation failed.\n\n"
+                    f"{type(exc).__name__}: {exc}"
                 )
-
                 return
 
-        if not seo:
-
-            st.error(
-                "❌ SEO generation returned an empty result."
-            )
-
+        if not seo or not seo.strip():
+            st.error("❌ SEO generation returned an empty result.")
             return
 
         # ==================================================
         # SAVE SEO
         # ==================================================
 
-        save_seo(
-            seo
-        )
+        try:
+            save_seo(seo)
 
-        project_id = get_project_id()
+            project_id = get_project_id()
 
-        if project_id is not None:
+            if project_id is not None:
+                update_seo(project_id, seo)
+                st.success(
+                    f"✅ SEO Package saved to Project #{project_id}"
+                )
+            else:
+                st.warning(
+                    "⚠ Project ID not found. "
+                    "SEO saved only in the current session."
+                )
 
-            update_seo(
-                project_id,
-                seo,
-            )
+            saved_seo = seo
 
-            st.success(
-                f"✅ SEO Package saved to Project #{project_id}"
-            )
-
-        else:
-
+        except Exception as exc:
+            # Generation succeeded even if persistence fails.
             st.warning(
-                "⚠ Project ID not found.\n"
-                "SEO saved only in the current session."
+                "⚠ SEO was generated successfully, but saving it "
+                f"encountered an issue: {type(exc).__name__}: {exc}"
             )
-
-        saved_seo = seo
+            saved_seo = seo
 
     # ======================================================
     # DISPLAY SEO
     # ======================================================
 
     if saved_seo:
-
         st.divider()
-
-        st.subheader(
-            "📊 SEO Package Statistics"
-        )
+        st.subheader("📊 SEO Package Statistics")
 
         # ==================================================
         # OBJECTIVE STATISTICS
@@ -311,27 +330,30 @@ def show_seo():
 
         secondary_count = count_section_items(
             saved_seo,
-            "Secondary Keywords",
+            "📈 Secondary Keywords",
         )
+
+        if secondary_count == 0:
+            secondary_count = count_section_items(
+                saved_seo,
+                "Secondary Keywords",
+            )
 
         long_tail_count = count_section_items(
             saved_seo,
-            "Long Tail Keywords",
+            "🚀 Long Tail Keywords",
         )
 
-        tag_count = count_section_items(
-            saved_seo,
-            "YouTube Tags",
-        )
+        if long_tail_count == 0:
+            long_tail_count = count_section_items(
+                saved_seo,
+                "Long Tail Keywords",
+            )
 
-        hashtag_count = count_trending_hashtags(
-            saved_seo
-        )
+        hashtag_count = count_hashtags(saved_seo)
+        tag_count = count_youtube_tags(saved_seo)
 
-        keyword_count = (
-            secondary_count
-            + long_tail_count
-        )
+        keyword_count = secondary_count + long_tail_count
 
         # ==================================================
         # STATISTICS DISPLAY
@@ -341,22 +363,22 @@ def show_seo():
 
         m1.metric(
             "🔥 Alternative Titles",
-            alternative_title_count,
+            _display_count("titles", alternative_title_count),
         )
 
         m2.metric(
             "🖼 Thumbnail Ideas",
-            thumbnail_count,
+            _display_count("thumbnails", thumbnail_count),
         )
 
         m3.metric(
             "🔑 Keywords",
-            keyword_count,
+            _display_count("keywords", keyword_count),
         )
 
         m4.metric(
-            "#️⃣ Trending Hashtags",
-            hashtag_count,
+            "#️⃣ Hashtags",
+            _display_count("hashtags", hashtag_count),
         )
 
         st.divider()
@@ -369,9 +391,10 @@ def show_seo():
 
         m5.metric(
             "🏷 YouTube Tags",
-            tag_count,
+            _display_count("tags", tag_count),
         )
 
+        # Secondary + long-tail are two keyword groups.
         m6.metric(
             "🔑 Keyword Groups",
             2,
@@ -383,13 +406,9 @@ def show_seo():
         # PACKAGE CONTENT
         # ==================================================
 
-        st.subheader(
-            "🚀 Complete SEO Package"
-        )
+        st.subheader("🚀 Complete SEO Package")
 
-        st.markdown(
-            saved_seo
-        )
+        st.markdown(saved_seo)
 
         # ==================================================
         # DOWNLOAD

@@ -1,1400 +1,1165 @@
-import json
-import re
+"""
+Story Planner UI (Streamlit view)
+
+Router entry point:
+    show_story_planner()
+
+Important:
+    Every newly generated Story Planner blueprint starts a fresh downstream
+    pipeline state. Old Script / Voice / Thumbnail / Video artifacts are
+    cleared from Streamlit session state so later pages cannot accidentally
+    display content belonging to the previous topic.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict
 
 import streamlit as st
 
 from agents.story_planner_agent import generate_story_plan
 
-from database.session import (
-    get_research,
-    save_story_plan,
-    get_project_id,
-)
-
-from database.database import update_story_plan
-
-
-# ==========================================================
-# HELPERS
-# ==========================================================
-
-
-def _value_to_text(value, level=0):
-    """
-    Convert Story Planner output into readable Markdown text.
-
-    Supports:
-        - string
-        - dictionary
-        - list
-        - numbers
-        - booleans
-        - None
-    """
-
-    if value is None:
-        return ""
-
-    # ------------------------------------------------------
-    # STRING
-    # ------------------------------------------------------
-
-    if isinstance(value, str):
-        return value.strip()
-
-    # ------------------------------------------------------
-    # SIMPLE VALUES
-    # ------------------------------------------------------
-
-    if isinstance(value, (int, float, bool)):
-        return str(value)
-
-    # ------------------------------------------------------
-    # LIST
-    # ------------------------------------------------------
-
-    if isinstance(value, list):
-
-        parts = []
-
-        for item in value:
-
-            if item is None:
-                continue
-
-            if isinstance(item, dict):
-
-                item_text = _dict_to_markdown(
-                    item,
-                    level=level,
-                )
-
-                if item_text:
-                    parts.append(item_text)
-
-            elif isinstance(item, list):
-
-                item_text = _value_to_text(
-                    item,
-                    level=level,
-                )
-
-                if item_text:
-                    parts.append(item_text)
-
-            else:
-
-                item_text = _value_to_text(
-                    item,
-                    level=level,
-                )
-
-                if item_text:
-                    parts.append(
-                        f"- {item_text}"
-                    )
-
-        return "\n\n".join(
-            part
-            for part in parts
-            if part
-        )
-
-    # ------------------------------------------------------
-    # DICTIONARY
-    # ------------------------------------------------------
-
-    if isinstance(value, dict):
-
-        return _dict_to_markdown(
-            value,
-            level=level,
-        )
-
-    # ------------------------------------------------------
-    # FINAL FALLBACK
-    # ------------------------------------------------------
-
-    try:
-
-        return json.dumps(
-            value,
-            indent=2,
-            ensure_ascii=False,
-        )
-
-    except Exception:
-
-        return str(value)
-
-
-def _dict_to_markdown(data, level=0):
-    """
-    Convert a dictionary returned by the Story Planner
-    into readable Markdown.
-
-    Nested dictionaries and lists are supported.
-    """
-
-    if not isinstance(data, dict):
-
-        return _value_to_text(
-            data,
-            level=level,
-        )
-
-    parts = []
-
-    for key, value in data.items():
-
-        if value is None:
-            continue
-
-        title = (
-            str(key)
-            .replace("_", " ")
-            .strip()
-            .title()
-        )
-
-        # --------------------------------------------------
-        # DICTIONARY
-        # --------------------------------------------------
-
-        if isinstance(value, dict):
-
-            parts.append(
-                f"### {title}"
-            )
-
-            nested = _dict_to_markdown(
-                value,
-                level=level + 1,
-            )
-
-            if nested:
-                parts.append(nested)
-
-        # --------------------------------------------------
-        # LIST
-        # --------------------------------------------------
-
-        elif isinstance(value, list):
-
-            parts.append(
-                f"### {title}"
-            )
-
-            for item in value:
-
-                if item is None:
-                    continue
-
-                if isinstance(item, dict):
-
-                    item_text = _dict_to_markdown(
-                        item,
-                        level=level + 1,
-                    )
-
-                    if item_text:
-                        parts.append(
-                            item_text
-                        )
-
-                elif isinstance(item, list):
-
-                    item_text = _value_to_text(
-                        item,
-                        level=level + 1,
-                    )
-
-                    if item_text:
-                        parts.append(
-                            item_text
-                        )
-
-                else:
-
-                    item_text = _value_to_text(
-                        item,
-                        level=level + 1,
-                    )
-
-                    if item_text:
-                        parts.append(
-                            f"- {item_text}"
-                        )
-
-        # --------------------------------------------------
-        # NORMAL VALUE
-        # --------------------------------------------------
-
-        else:
-
-            text = _value_to_text(
-                value,
-                level=level + 1,
-            )
-
-            if text:
-
-                parts.append(
-                    f"**{title}:** {text}"
-                )
-
-    return "\n\n".join(
-        part
-        for part in parts
-        if part
+try:
+    from database.session import (
+        get_research,
+        save_story_plan,
+        get_story_plan,
     )
+except Exception:
 
+    def get_research() -> Any:
+        return st.session_state.get("research", "")
 
-def _get_current_topic(research):
-    """
-    Safely determine the current research topic.
+    def save_story_plan(bp: Any) -> None:
+        st.session_state["story_plan"] = bp
+        st.session_state["story_plan_data"] = bp
 
-    Priority:
-        1. Explicit topic saved in session state
-        2. Common topic/title session-state keys
-        3. Topic inside research dictionary
-        4. First useful research title
-        5. Current Topic fallback
+    def get_story_plan() -> Any:
+        return st.session_state.get("story_plan")
 
-    This avoids requiring a get_topic() function that may
-    not exist in database.session.
-    """
 
-    # ------------------------------------------------------
-    # SESSION STATE KEYS
-    # ------------------------------------------------------
+# ============================================================================
+# PRODUCTION CONFIGURATION
+# ============================================================================
 
-    possible_keys = [
-        "topic",
-        "research_topic",
-        "selected_topic",
-        "current_topic",
-        "selected_research_topic",
-        "trending_topic",
-        "research_title",
-    ]
+def _production_config(research: str) -> Dict[str, Any]:
+    """Render controls and return exactly the values selected by the user."""
 
-    for key in possible_keys:
+    st.subheader("🎛️ Production Configuration")
 
-        value = st.session_state.get(
-            key
-        )
+    col1, col2 = st.columns(2)
 
-        if isinstance(value, str):
-
-            value = value.strip()
-
-            if value:
-                return value
-
-    # ------------------------------------------------------
-    # RESEARCH DICTIONARY
-    # ------------------------------------------------------
-
-    if isinstance(research, dict):
-
-        for key in [
-            "topic",
-            "title",
-            "name",
-        ]:
-
-            value = research.get(key)
-
-            if isinstance(value, str):
-
-                value = value.strip()
-
-                if value:
-                    return value
-
-    # ------------------------------------------------------
-    # RESEARCH STRING
-    # ------------------------------------------------------
-
-    if isinstance(research, str):
-
-        text = research.strip()
-
-        # Try Markdown heading.
-        heading_match = re.search(
-            r"(?im)^#\s+(?:research(?:\s+brief)?|topic)\s*:?\s*(.+)$",
-            text,
-        )
-
-        if heading_match:
-
-            title = heading_match.group(1).strip()
-
-            if title:
-                return title
-
-    # ------------------------------------------------------
-    # FALLBACK
-    # ------------------------------------------------------
-
-    return "Current Topic"
-
-
-def _count_story_content(
-    text,
-    story_data=None,
-):
-    """
-    Calculate safe production statistics.
-
-    Structured Story Planner data is preferred over
-    searching the rendered Markdown.
-    """
-
-    if text is None:
-        text = ""
-
-    text = str(text)
-
-    # ------------------------------------------------------
-    # WORD COUNT
-    # ------------------------------------------------------
-
-    words = len(
-        text.split()
-    )
-
-    # ------------------------------------------------------
-    # DEFAULT COUNTS
-    # ------------------------------------------------------
-
-    scene_count = 0
-    image_prompt_count = 0
-    video_prompt_count = 0
-
-    # ------------------------------------------------------
-    # STRUCTURED DATA
-    # ------------------------------------------------------
-
-    if isinstance(story_data, dict):
-
-        scenes = story_data.get(
-            "scenes",
-            [],
-        )
-
-        if isinstance(scenes, list):
-
-            scene_count = len(
-                [
-                    scene
-                    for scene in scenes
-                    if isinstance(scene, dict)
-                    or scene
-                ]
-            )
-
-            for scene in scenes:
-
-                if not isinstance(scene, dict):
-                    continue
-
-                image_prompt = scene.get(
-                    "image_generation_prompt"
-                )
-
-                video_prompt = scene.get(
-                    "video_generation_prompt"
-                )
-
-                if image_prompt:
-                    image_prompt_count += 1
-
-                if video_prompt:
-                    video_prompt_count += 1
-
-        # --------------------------------------------------
-        # OTHER POSSIBLE PROMPT LOCATIONS
-        # --------------------------------------------------
-
-        if image_prompt_count == 0:
-
-            image_prompts = story_data.get(
-                "image_prompts"
-            )
-
-            if isinstance(image_prompts, list):
-                image_prompt_count = len(
-                    image_prompts
-                )
-
-        if video_prompt_count == 0:
-
-            video_prompts = story_data.get(
-                "video_prompts"
-            )
-
-            if isinstance(video_prompts, list):
-                video_prompt_count = len(
-                    video_prompts
-                )
-
-    # ------------------------------------------------------
-    # TEXT FALLBACK FOR SCENES
-    # ------------------------------------------------------
-
-    if scene_count == 0:
-
-        scene_patterns = [
-            r"\*\*scene:\*\*",
-            r"\*\*scene\s+\d+",
-            r"(?im)^scene\s+\d+\s*:",
-            r"(?im)^scene\s+\d+\s*$",
-        ]
-
-        for pattern in scene_patterns:
-
-            matches = re.findall(
-                pattern,
-                text,
-            )
-
-            if matches:
-
-                scene_count = len(
-                    matches
-                )
-
-                break
-
-    # ------------------------------------------------------
-    # TEXT FALLBACK FOR IMAGE PROMPTS
-    # ------------------------------------------------------
-
-    if image_prompt_count == 0:
-
-        image_prompt_count = len(
-            re.findall(
-                r"image generation prompt",
-                text,
-                flags=re.IGNORECASE,
-            )
-        )
-
-    # ------------------------------------------------------
-    # TEXT FALLBACK FOR VIDEO PROMPTS
-    # ------------------------------------------------------
-
-    if video_prompt_count == 0:
-
-        video_prompt_count = len(
-            re.findall(
-                r"video generation prompt",
-                text,
-                flags=re.IGNORECASE,
-            )
-        )
-
-    return {
-        "words": words,
-        "scenes": scene_count,
-        "image_prompts": image_prompt_count,
-        "video_prompts": video_prompt_count,
-    }
-
-
-# ==========================================================
-# STORY PLANNER PAGE
-# ==========================================================
-
-
-def show_story_planner():
-
-    st.title(
-        "🎬 AI Story Planner"
-    )
-
-    st.caption(
-        "Transform research into a detailed production blueprint "
-        "powered by local AI."
-    )
-
-    # ======================================================
-    # LOAD RESEARCH
-    # ======================================================
-
-    research = get_research()
-
-    if not research:
-
-        st.warning(
-            "⚠️ Please generate the Research report first."
-        )
-
-        return
-
-    st.success(
-        "✅ Research Loaded Successfully"
-    )
-
-    # ======================================================
-    # PRODUCTION PIPELINE
-    # ======================================================
-
-    st.markdown(
-        "### 📌 Production Pipeline"
-    )
-
-    col1, col2, col3, col4, col5 = st.columns(5)
+    # ------------------------------------------------------------------
+    # Left column
+    # ------------------------------------------------------------------
 
     with col1:
-        st.success("✅ Research")
-
-    with col2:
-        st.info("🟢 Story Planner")
-
-    with col3:
-        st.write("⚪ Script")
-
-    with col4:
-        st.write("⚪ SEO")
-
-    with col5:
-        st.write("⚪ Thumbnail")
-
-    st.divider()
-
-    # ======================================================
-    # RESEARCH PREVIEW
-    # ======================================================
-
-    with st.expander(
-        "📄 Research Summary",
-        expanded=False,
-    ):
-
-        if isinstance(research, str):
-
-            st.markdown(
-                research
-            )
-
-        else:
-
-            st.json(
-                research
-            )
-
-    st.divider()
-
-    # ======================================================
-    # GET CURRENT TOPIC
-    # ======================================================
-
-    topic = _get_current_topic(
-        research
-    )
-
-    # ======================================================
-    # PRODUCTION CONFIGURATION
-    # ======================================================
-
-    st.subheader(
-        "🎯 Production Configuration"
-    )
-
-    left, right = st.columns(2)
-
-    # ======================================================
-    # LEFT COLUMN
-    # ======================================================
-
-    with left:
-
-        audience = st.selectbox(
-            "👥 Target Audience",
-            [
-                "General Audience",
-                "Students",
-                "Professionals",
-                "Content Creators",
-                "Gamers",
-                "Movie Fans",
-                "Tech Enthusiasts",
-                "Business Audience",
-                "Kids",
-                "Teenagers",
-            ],
-        )
 
         content_type = st.selectbox(
-            "🎬 Content Type",
+            "Content Type",
             [
                 "Documentary",
-                "News",
                 "Explainer",
                 "Educational",
-                "Commentary",
+                "News",
                 "Review",
+                "Story",
+                "Character Story",
+                "Short Film",
                 "Storytelling",
-                "Tutorial",
-                "Comparison",
-                "Case Study",
-                "Biography",
-                "Timeline",
+                "Commentary",
+                "Interview",
             ],
+            index=0,
+            key="story_content_type",
         )
 
-        tone = st.selectbox(
-            "🎭 Video Tone",
+        audience = st.selectbox(
+            "Target Audience",
             [
-                "Professional",
-                "Cinematic",
-                "Energetic",
-                "Inspirational",
-                "Friendly",
-                "Serious",
-                "Humorous",
-                "Dramatic",
-                "Suspenseful",
+                "General Viewers",
+                "Kids",
+                "Teens",
+                "Movie Fans",
+                "Professionals",
+                "Students",
             ],
+            index=0,
+            key="story_target_audience",
         )
 
         duration = st.selectbox(
-            "⏱ Video Length",
+            "Video Length",
             [
                 "30 Seconds",
                 "60 Seconds",
+                "90 Seconds",
                 "3 Minutes",
                 "5 Minutes",
-                "8 Minutes",
-                "10 Minutes",
-                "15 Minutes",
             ],
+            index=1,
+            key="story_video_length",
         )
 
         goal = st.selectbox(
-            "🎯 Primary Goal",
+            "Primary Goal",
             [
                 "Inform",
                 "Educate",
                 "Entertain",
+                "Inspire",
+                "Tell a Story",
                 "Explain",
-                "Review",
-                "Compare",
                 "Persuade",
             ],
+            index=0,
+            key="story_primary_goal",
         )
 
-    # ======================================================
-    # RIGHT COLUMN
-    # ======================================================
+    # ------------------------------------------------------------------
+    # Right column
+    # ------------------------------------------------------------------
 
-    with right:
+    with col2:
+
+        tone = st.selectbox(
+            "Video Tone",
+            [
+                "Educational",
+                "Professional",
+                "Storytelling",
+                "Casual",
+                "Exciting",
+                "Funny",
+                "Inspirational",
+                "Suspenseful",
+                "Dramatic",
+                "Cinematic",
+            ],
+            index=0,
+            key="story_video_tone",
+        )
 
         voice_style = st.selectbox(
-            "🎙 Narration Style",
+            "Narration Style",
             [
-                "Professional Narrator",
-                "Documentary",
-                "News Anchor",
-                "Educational",
-                "Storyteller",
+                "Professional",
                 "Conversational",
-                "Motivational",
+                "Storyteller",
+                "Friendly",
+                "Warm",
                 "Energetic",
-                "MrBeast Style",
-                "Morgan Freeman Style",
+                "Calm",
+                "Dramatic",
             ],
+            index=0,
+            key="story_narration_style",
         )
 
         visual_style = st.selectbox(
-            "🎨 Visual Style",
+            "Visual Style",
             [
                 "Cinematic",
-                "Photorealistic",
-                "Modern YouTube",
-                "Minimal",
-                "Dark",
-                "Colorful",
-                "Tech",
                 "Documentary",
-                "News Studio",
-                "Ultra Realistic",
+                "Cartoon",
+                "2D Animation",
+                "3D Animation",
+                "Realistic",
+                "Minimalist",
+                "Vibrant",
             ],
-        )
-
-        camera_style = st.multiselect(
-            "📷 Preferred Camera Style",
-            [
-                "Talking Head",
-                "Wide Cinematic",
-                "Drone Shot",
-                "Close Up",
-                "Tracking Shot",
-                "Slow Motion",
-                "Handheld",
-                "POV",
-                "Overhead",
-                "Macro",
-                "Dutch Angle",
-                "Screen Recording",
-            ],
-            default=[
-                "Wide Cinematic",
-                "Close Up",
-            ],
+            index=0,
+            key="story_visual_style",
         )
 
         music_style = st.selectbox(
-            "🎵 Background Music",
+            "Background Music",
             [
                 "Cinematic",
-                "Inspirational",
-                "Epic",
-                "Corporate",
-                "Documentary",
-                "News",
-                "Electronic",
-                "Lo-Fi",
                 "Ambient",
-                "No Music",
+                "Upbeat",
+                "Tense",
+                "None",
             ],
+            index=0,
+            key="story_music_style",
         )
 
-    st.divider()
+    # ------------------------------------------------------------------
+    # Camera
+    # ------------------------------------------------------------------
 
-    # ======================================================
-    # ADVANCED PRODUCTION SETTINGS
-    # ======================================================
+    camera_style = st.multiselect(
+        "Preferred Camera Style",
+        [
+            "Wide Cinematic",
+            "Close Up",
+            "Medium Shot",
+            "Aerial",
+            "Tracking Shot",
+            "Handheld",
+            "Static",
+            "Over-the-Shoulder",
+        ],
+        default=[
+            "Wide Cinematic",
+            "Close Up",
+        ],
+        key="story_camera_style",
+    )
 
-    st.subheader(
+    # ------------------------------------------------------------------
+    # Advanced settings
+    # ------------------------------------------------------------------
+
+    with st.expander(
         "⚙️ Advanced Production Settings"
+    ):
+
+        a1, a2, a3 = st.columns(3)
+
+        with a1:
+
+            excitement = st.slider(
+                "Excitement Level",
+                0,
+                10,
+                8,
+                key="story_excitement",
+            )
+
+            emotional = st.slider(
+                "Emotional Depth",
+                0,
+                10,
+                5,
+                key="story_emotional",
+            )
+
+        with a2:
+
+            visual_richness = st.slider(
+                "Visual Richness",
+                0,
+                10,
+                8,
+                key="story_visual_richness",
+            )
+
+            cinematic_scale = st.slider(
+                "Cinematic Scale",
+                0,
+                10,
+                8,
+                key="story_cinematic_scale",
+            )
+
+        with a3:
+
+            suspense = st.slider(
+                "Suspense Level",
+                0,
+                10,
+                5,
+                key="story_suspense",
+            )
+
+            comedy = st.slider(
+                "Comedy Level",
+                0,
+                10,
+                2,
+                key="story_comedy",
+            )
+
+    # =========================================================================
+    # STORY / CHARACTER CONFIGURATION
+    # =========================================================================
+
+    is_character_story = content_type in {
+        "Story",
+        "Character Story",
+        "Short Film",
+        "Storytelling",
+    }
+
+    main_character = ""
+    theme = ""
+    characters = []
+
+    with st.expander(
+        "📖 Storytelling Configuration",
+        expanded=is_character_story,
+    ):
+
+        main_character = st.text_input(
+            "Main Character",
+            "",
+            key="story_main_character",
+            help=(
+                "Enter the main character name for character-driven stories."
+            ),
+        )
+
+        theme = st.text_input(
+            "Story Theme",
+            "",
+            key="story_theme",
+        )
+
+        if is_character_story:
+
+            st.markdown(
+                "### 🎭 Cartoon / Character Setup"
+            )
+
+            character_count = st.selectbox(
+                "Number of Characters",
+                [1, 2, 3],
+                index=0,
+                key="story_character_count",
+            )
+
+            st.caption(
+                "The same character identity, appearance and outfit are "
+                "carried through every scene."
+            )
+
+            for number in range(
+                1,
+                character_count + 1,
+            ):
+
+                with st.container(border=True):
+
+                    st.markdown(
+                        f"**Character {number}**"
+                    )
+
+                    c1, c2 = st.columns(2)
+
+                    with c1:
+
+                        name = st.text_input(
+                            "Name",
+                            ""
+                            if number > 1
+                            else main_character,
+                            key=f"story_character_{number}_name",
+                        )
+
+                        role = st.text_input(
+                            "Role",
+                            (
+                                "Main character"
+                                if number == 1
+                                else "Friend / helper"
+                            ),
+                            key=f"story_character_{number}_role",
+                        )
+
+                        personality = st.text_input(
+                            "Personality",
+                            (
+                                "Brave and curious"
+                                if number == 1
+                                else "Friendly and helpful"
+                            ),
+                            key=(
+                                f"story_character_"
+                                f"{number}_personality"
+                            ),
+                        )
+
+                    with c2:
+
+                        appearance = st.text_input(
+                            "Appearance",
+                            "Memorable cartoon design",
+                            key=(
+                                f"story_character_"
+                                f"{number}_appearance"
+                            ),
+                        )
+
+                        clothing = st.text_input(
+                            "Clothing / Accessories",
+                            "Consistent outfit",
+                            key=(
+                                f"story_character_"
+                                f"{number}_clothing"
+                            ),
+                        )
+
+                    if name.strip():
+
+                        characters.append(
+                            {
+                                "name": name.strip(),
+                                "role": role.strip(),
+                                "personality": personality.strip(),
+                                "appearance": appearance.strip(),
+                                "clothing": clothing.strip(),
+                            }
+                        )
+
+        else:
+
+            st.caption(
+                "Character setup appears when Story, Character Story, "
+                "Short Film, or Storytelling is selected."
+            )
+
+    # =========================================================================
+    # CURRENT TOPIC
+    # =========================================================================
+
+    topic = (
+        st.session_state.get("topic", "")
+        or st.session_state.get("research_topic", "")
+        or st.session_state.get("video_topic", "")
     )
 
-    adv_left, adv_right = st.columns(2)
+    topic = str(topic).strip()
 
-    with adv_left:
+    # =========================================================================
+    # FINAL CONFIG SENT TO AGENT
+    # =========================================================================
 
-        excitement_level = st.slider(
-            "🔥 Excitement Level",
-            1,
-            10,
-            8,
-        )
-
-        emotional_level = st.slider(
-            "❤️ Emotional Depth",
-            1,
-            10,
-            7,
-        )
-
-        visual_richness = st.slider(
-            "🎨 Visual Richness",
-            1,
-            10,
-            9,
-        )
-
-    with adv_right:
-
-        cinematic_scale = st.slider(
-            "🎥 Cinematic Scale",
-            1,
-            10,
-            9,
-        )
-
-        suspense_level = st.slider(
-            "😨 Suspense Level",
-            1,
-            10,
-            6,
-        )
-
-        comedy_level = st.slider(
-            "😂 Comedy Level",
-            1,
-            10,
-            3,
-        )
-
-    # ======================================================
-    # STORYTELLING OPTIONS
-    # ======================================================
-
-    if content_type == "Storytelling":
-
-        st.divider()
-
-        st.subheader(
-            "📖 Storytelling Configuration"
-        )
-
-        story_left, story_right = st.columns(2)
-
-        with story_left:
-
-            main_character = st.text_input(
-                "🦸 Main Character",
-                placeholder=(
-                    "Example: Tiny obsolete street sweeper "
-                    "robot named Barnaby"
-                ),
-            )
-
-            character_personality = st.multiselect(
-                "✨ Character Personality",
-                [
-                    "Curious",
-                    "Brave",
-                    "Funny",
-                    "Kind",
-                    "Shy",
-                    "Lonely",
-                    "Fearless",
-                    "Hopeful",
-                    "Stubborn",
-                    "Intelligent",
-                    "Creative",
-                    "Emotional",
-                    "Selfless",
-                    "Optimistic",
-                    "Sarcastic",
-                ],
-            )
-
-            character_goal = st.text_input(
-                "🎯 Character Goal",
-                placeholder=(
-                    "Example: Wants to fly again"
-                ),
-            )
-
-            character_fear = st.text_input(
-                "😨 Biggest Fear",
-                placeholder=(
-                    "Example: Being forgotten forever"
-                ),
-            )
-
-            story_theme = st.selectbox(
-                "🌎 Story Theme",
-                [
-                    "Hope",
-                    "Freedom",
-                    "Friendship",
-                    "Sacrifice",
-                    "Innovation",
-                    "Adventure",
-                    "Love",
-                    "Loss",
-                    "Dreams",
-                    "Survival",
-                    "Curiosity",
-                    "Redemption",
-                ],
-            )
-
-        with story_right:
-
-            world_type = st.selectbox(
-                "🌍 World Type",
-                [
-                    "Modern City",
-                    "Cyberpunk",
-                    "Solarpunk",
-                    "Fantasy",
-                    "Steampunk",
-                    "Post Apocalyptic",
-                    "Dystopian",
-                    "Space Colony",
-                    "Ancient Kingdom",
-                    "Alien Planet",
-                ],
-            )
-
-            conflict_type = st.selectbox(
-                "⚔️ Main Conflict",
-                [
-                    "Government",
-                    "Nature",
-                    "Artificial Intelligence",
-                    "Monster",
-                    "War",
-                    "Internal",
-                    "Survival",
-                    "Mystery",
-                    "Time",
-                    "Family",
-                ],
-            )
-
-            ending_style = st.selectbox(
-                "🏁 Ending Style",
-                [
-                    "Triumphant",
-                    "Hopeful",
-                    "Emotional",
-                    "Bittersweet",
-                    "Mind Blowing",
-                    "Unexpected Twist",
-                    "Open Ending",
-                    "Inspirational",
-                ],
-            )
-
-            animation_style = st.selectbox(
-                "🎨 Animation Style",
-                [
-                    "Pixar",
-                    "Disney",
-                    "DreamWorks",
-                    "Anime",
-                    "Ghibli",
-                    "Unreal Engine 5",
-                    "Photorealistic",
-                    "Stylized CGI",
-                ],
-            )
-
-            image_style = st.selectbox(
-                "🖼️ Image Generation Style",
-                [
-                    "Pixar",
-                    "Disney",
-                    "DreamWorks",
-                    "Anime",
-                    "Ghibli",
-                    "Photorealistic",
-                    "Stylized CGI",
-                    "Concept Art",
-                ],
-            )
-
-    else:
-
-        main_character = ""
-        character_personality = []
-        character_goal = ""
-        character_fear = ""
-        story_theme = ""
-        world_type = ""
-        conflict_type = ""
-        ending_style = ""
-        animation_style = ""
-        image_style = ""
-
-    st.divider()
-
-    # ======================================================
-    # PRODUCTION SUMMARY
-    # ======================================================
-
-    st.info(
-        f"""
-### 📋 Production Summary
-
-📌 **Topic:** {topic}
-
-👥 **Audience:** {audience}
-
-🎬 **Content Type:** {content_type}
-
-🎭 **Tone:** {tone}
-
-🎯 **Goal:** {goal}
-
-⏱ **Duration:** {duration}
-
-🎙 **Narration:** {voice_style}
-
-🎨 **Visual Style:** {visual_style}
-
-📷 **Camera Style:** {
-    ", ".join(camera_style)
-    if camera_style
-    else "Default"
-}
-
-🎵 **Music Style:** {music_style}
-"""
-    )
-
-    # ======================================================
-    # BUILD PLANNER CONFIG
-    # ======================================================
-
-    planner_config = {
-
-        # IMPORTANT:
-        # The topic was previously missing here.
+    return {
         "topic": topic,
 
         "research": research,
 
-        "audience": audience,
-
         "content_type": content_type,
 
-        "tone": tone,
+        "audience": audience,
 
         "duration": duration,
 
         "goal": goal,
 
+        "tone": tone,
+
         "voice_style": voice_style,
 
         "visual_style": visual_style,
 
-        "camera_style": camera_style,
-
         "music_style": music_style,
 
+        "camera_style": camera_style,
+
         "advanced": {
-
-            "excitement_level": excitement_level,
-
+            "excitement_level": excitement,
+            "emotional_level": emotional,
             "visual_richness": visual_richness,
-
             "cinematic_scale": cinematic_scale,
-
-            "emotional_level": emotional_level,
-
-            "suspense_level": suspense_level,
-
-            "comedy_level": comedy_level,
+            "suspense_level": suspense,
+            "comedy_level": comedy,
         },
 
         "storytelling": {
-
-            "main_character": main_character,
-
-            "personality": character_personality,
-
-            "goal": character_goal,
-
-            "fear": character_fear,
-
-            "theme": story_theme,
-
-            "world_type": world_type,
-
-            "conflict": conflict_type,
-
-            "ending": ending_style,
-
-            "animation_style": animation_style,
-
-            "image_style": image_style,
+            "main_character": main_character.strip(),
+            "theme": theme.strip(),
+            "characters": characters,
         },
     }
 
-    # ======================================================
-    # GENERATE BUTTON
-    # ======================================================
 
-    if st.button(
-        "🚀 Generate Production Blueprint",
-        use_container_width=True,
-        type="primary",
-    ):
+# ============================================================================
+# IMPORTANT PIPELINE RESET
+# ============================================================================
 
-        with st.spinner(
-            "🧠 AI is planning your production..."
-        ):
+def _clear_downstream_state() -> None:
+    """
+    Start a fresh downstream pipeline for the newly generated blueprint.
 
-            try:
+    This prevents the following pages from displaying artifacts generated
+    for the previous topic:
 
-                generated_plan = (
-                    generate_story_plan(
-                        planner_config
-                    )
-                )
+        Script Generator
+        SEO
+        Thumbnail
+        Voice Creator
+        Video Creator
 
-            except Exception as e:
+    We intentionally DO NOT delete files from outputs/.
+    Only the active Streamlit session artifacts are invalidated.
+    """
 
-                st.error(
-                    "❌ Failed to generate production blueprint."
-                )
+    stale_keys = [
+        # Script
+        "generated_script",
+        "script",
+        "production_script",
+        "final_script",
 
-                st.exception(e)
+        # SEO
+        "seo",
 
-                return
+        # Thumbnail
+        "thumbnail",
+        "thumbnail_package",
 
-        # ==================================================
-        # VALIDATE RESULT
-        # ==================================================
+        # Voice
+        "voice",
+        "voice_package",
 
-        if generated_plan is None:
+        # Video
+        "video",
+        "video_package",
+    ]
 
-            st.error(
-                "❌ Story Planner returned no result."
-            )
-
-            return
-
-        # ==================================================
-        # KEEP ORIGINAL STRUCTURED RESULT
-        # ==================================================
-
-        st.session_state[
-            "story_plan_data"
-        ] = generated_plan
-
-        # ==================================================
-        # CONVERT TO DISPLAY TEXT
-        # ==================================================
-
-        story_plan_text = _value_to_text(
-            generated_plan
+    for key in stale_keys:
+        st.session_state.pop(
+            key,
+            None,
         )
 
-        if not story_plan_text.strip():
-
-            st.error(
-                "❌ Story Planner returned an empty blueprint."
-            )
-
-            return
-
-        st.session_state[
-            "story_plan_text"
-        ] = story_plan_text
-
-        # ==================================================
-        # SAVE SESSION
-        # ==================================================
-
-        try:
-
-            save_story_plan(
-                generated_plan
-            )
-
-        except Exception as e:
-
-            st.warning(
-                "⚠️ Blueprint generated, but session save failed."
-            )
-
-            st.caption(
-                str(e)
-            )
-
-        # ==================================================
-        # SAVE DATABASE
-        # ==================================================
-
-        project_id = get_project_id()
-
-        if project_id is not None:
-
-            try:
-
-                update_story_plan(
-                    project_id,
-                    generated_plan,
-                )
-
-                st.success(
-                    f"✅ Production Blueprint saved to "
-                    f"Project #{project_id}"
-                )
-
-            except Exception as e:
-
-                st.warning(
-                    "⚠️ Blueprint generated, but database save failed."
-                )
-
-                st.caption(
-                    str(e)
-                )
-
-        else:
-
-            st.success(
-                "✅ Production Blueprint generated successfully."
-            )
-
-            st.info(
-                "Blueprint is currently saved in this session."
-            )
-
-    # ======================================================
-    # GET GENERATED BLUEPRINT
-    # ======================================================
-
-    story_plan_data = st.session_state.get(
-        "story_plan_data"
+    # Give this pipeline run a unique generation number.
+    previous_id = st.session_state.get(
+        "pipeline_generation_id",
+        0,
     )
 
-    story_plan_text = st.session_state.get(
-        "story_plan_text",
-        "",
+    try:
+        previous_id = int(previous_id)
+    except Exception:
+        previous_id = 0
+
+    st.session_state["pipeline_generation_id"] = (
+        previous_id + 1
     )
 
-    # ======================================================
-    # NOTHING GENERATED YET
-    # ======================================================
 
-    if story_plan_data is None or not story_plan_text:
+# ============================================================================
+# BLUEPRINT DISPLAY
+# ============================================================================
 
-        return
+def _render_blueprint(
+    bp: Dict[str, Any]
+) -> None:
+    """Render a complete generated blueprint."""
 
-    # ======================================================
-    # BLUEPRINT RESULTS
-    # ======================================================
+    st.success(
+        "✅ Production Blueprint generated."
+    )
 
-    st.divider()
+    # ------------------------------------------------------------------
+    # Summary
+    # ------------------------------------------------------------------
+
+    st.subheader(
+        "📋 Production Summary"
+    )
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric(
+        "Content Type",
+        bp.get(
+            "content_type",
+            "-",
+        ),
+    )
+
+    c2.metric(
+        "Audience",
+        bp.get(
+            "audience",
+            "-",
+        ),
+    )
+
+    c3.metric(
+        "Duration",
+        bp.get(
+            "duration",
+            "-",
+        ),
+    )
+
+    c4.metric(
+        "Scenes",
+        len(
+            bp.get(
+                "scenes",
+                [],
+            )
+        ),
+    )
+
+    # ------------------------------------------------------------------
+    # Statistics
+    # ------------------------------------------------------------------
 
     st.subheader(
         "📊 Production Statistics"
     )
 
-    # ======================================================
-    # CALCULATE SAFE STATISTICS
-    # ======================================================
+    s1, s2, s3 = st.columns(3)
 
-    stats = _count_story_content(
-        story_plan_text,
-        story_plan_data,
+    research_used = bp.get(
+        "research_used",
+        [],
     )
 
-    word_count = stats[
-        "words"
-    ]
-
-    scene_count = stats[
-        "scenes"
-    ]
-
-    image_prompt_count = stats[
-        "image_prompts"
-    ]
-
-    video_prompt_count = stats[
-        "video_prompts"
-    ]
-
-    # ======================================================
-    # STATISTICS CARDS
-    # ======================================================
-
-    stat1, stat2, stat3, stat4 = st.columns(4)
-
-    stat1.metric(
-        "📝 Words",
-        f"{word_count:,}",
+    visual_prompts = bp.get(
+        "visual_prompts",
+        [],
     )
 
-    stat2.metric(
-        "🎬 Scenes",
-        scene_count,
+    video_prompts = bp.get(
+        "video_prompts",
+        [],
     )
 
-    stat3.metric(
-        "🖼️ Visual Prompts",
-        image_prompt_count,
-    )
+    # Character stories are fictional.
+    # They intentionally do not require factual research claims.
+    if bp.get("story_mode"):
 
-    stat4.metric(
-        "🎥 Video Prompts",
-        video_prompt_count,
-    )
-
-    st.divider()
-
-    # ======================================================
-    # PRODUCTION BLUEPRINT
-    # ======================================================
-
-    st.subheader(
-        "🎬 Production Blueprint"
-    )
-
-    st.success(
-        "✅ Production blueprint generated successfully."
-    )
-
-    # ======================================================
-    # MAIN BLUEPRINT VIEWER
-    # ======================================================
-
-    with st.expander(
-        "📋 View Complete Production Blueprint",
-        expanded=True,
-    ):
-
-        st.markdown(
-            story_plan_text
+        s1.metric(
+            "Research Claims",
+            0,
         )
 
-    # ======================================================
-    # RAW BLUEPRINT
-    # ======================================================
+        st.caption(
+            "Character Story mode: this story is generated from the "
+            "character/theme configuration, so factual research claims "
+            "are not required."
+        )
+
+    else:
+
+        s1.metric(
+            "Research Claims",
+            len(research_used),
+        )
+
+    s2.metric(
+        "Visual Prompts",
+        len(visual_prompts),
+    )
+
+    s3.metric(
+        "Video Prompts",
+        len(video_prompts),
+    )
+
+    # ------------------------------------------------------------------
+    # Character Bible
+    # ------------------------------------------------------------------
+
+    if bp.get("story_mode"):
+
+        storytelling = bp.get(
+            "storytelling",
+            {},
+        )
+
+        st.markdown(
+            "### 🎭 Character Bible"
+        )
+
+        character_bible = storytelling.get(
+            "character_bible",
+            "",
+        )
+
+        if character_bible:
+
+            st.code(
+                str(character_bible),
+                language="text",
+            )
+
+        else:
+
+            for character in storytelling.get(
+                "characters",
+                [],
+            ):
+
+                st.markdown(
+                    f"**{character.get('name', '')}** — "
+                    f"{character.get('role', '')}"
+                )
+
+                st.caption(
+                    f"Appearance: "
+                    f"{character.get('appearance', '')} · "
+                    f"Clothing: "
+                    f"{character.get('clothing', '')} · "
+                    f"Personality: "
+                    f"{character.get('personality', '')}"
+                )
+
+    # ------------------------------------------------------------------
+    # Hook
+    # ------------------------------------------------------------------
+
+    st.markdown(
+        "### 🎣 Hook"
+    )
+
+    st.info(
+        bp.get(
+            "hook",
+            "",
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Story
+    # ------------------------------------------------------------------
+
+    st.markdown(
+        "### 🎬 Story Overview"
+    )
+
+    st.write(
+        bp.get(
+            "story",
+            "",
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Scenes
+    # ------------------------------------------------------------------
+
+    st.markdown(
+        "### 🎞️ Production Blueprint"
+    )
+
+    scenes = bp.get(
+        "scenes",
+        [],
+    )
+
+    for scene in scenes:
+
+        scene_number = scene.get(
+            "scene_number",
+            "?",
+        )
+
+        purpose = scene.get(
+            "purpose",
+            "Scene",
+        )
+
+        with st.expander(
+            f"Scene {scene_number} — {purpose}",
+            expanded=(
+                scene_number == 1
+            ),
+        ):
+
+            st.markdown(
+                f"**Story Beat:** "
+                f"{scene.get('story_beat', '')}"
+            )
+
+            st.markdown(
+                f"**Information:** "
+                f"{scene.get('information', '')}"
+            )
+
+            st.markdown(
+                f"**Character:** "
+                f"{scene.get('character', '')}"
+            )
+
+            st.markdown(
+                f"**Character Action:** "
+                f"{scene.get('character_action', '')}"
+            )
+
+            st.markdown(
+                f"**Visual Direction:** "
+                f"{scene.get('visual', '')}"
+            )
+
+            st.caption(
+                f"Transition: "
+                f"{scene.get('transition', '')} · "
+                f"Role: "
+                f"{scene.get('role', '-')}"
+            )
+
+            if scene.get(
+                "visual_prompt"
+            ):
+
+                with st.expander(
+                    "🖼️ Visual Prompt",
+                    expanded=False,
+                ):
+
+                    st.code(
+                        str(
+                            scene[
+                                "visual_prompt"
+                            ]
+                        ),
+                        language="text",
+                    )
+
+            if scene.get(
+                "video_prompt"
+            ):
+
+                with st.expander(
+                    "🎥 Video Prompt",
+                    expanded=False,
+                ):
+
+                    st.code(
+                        str(
+                            scene[
+                                "video_prompt"
+                            ]
+                        ),
+                        language="text",
+                    )
+
+    # ------------------------------------------------------------------
+    # Ending
+    # ------------------------------------------------------------------
+
+    st.markdown(
+        "### 🏁 Conclusion"
+    )
+
+    st.info(
+        bp.get(
+            "ending",
+            "",
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Research claims
+    # ------------------------------------------------------------------
+
+    if not bp.get("story_mode"):
+
+        with st.expander(
+            "🔎 Research Used"
+        ):
+
+            for i, claim in enumerate(
+                research_used,
+                start=1,
+            ):
+
+                st.markdown(
+                    f"{i}. {claim}"
+                )
+
+
+# ============================================================================
+# MAIN PAGE
+# ============================================================================
+
+def show_story_planner() -> None:
+    """Router entry point for the Story Planner page."""
+
+    st.title(
+        "🧭 Story Planner"
+    )
+
+    # ------------------------------------------------------------------
+    # Load current research
+    # ------------------------------------------------------------------
+
+    research = (
+        st.session_state.get(
+            "research_report"
+        )
+        or get_research()
+        or st.session_state.get(
+            "research",
+            "",
+        )
+    )
+
+    if not research or not str(
+        research
+    ).strip():
+
+        st.warning(
+            "No research found. Please run the "
+            "**Research** step first, then come back here."
+        )
+
+        return
+
+    # ------------------------------------------------------------------
+    # Research preview
+    # ------------------------------------------------------------------
 
     with st.expander(
-        "🔍 View Raw Blueprint Text",
+        "📄 Loaded Research",
         expanded=False,
     ):
 
-        st.text_area(
-            "Production Blueprint",
-            value=story_plan_text,
-            height=700,
-            label_visibility="collapsed",
+        st.text(
+            str(research)[:4000]
         )
 
-    # ======================================================
-    # STRUCTURED DATA
-    # ======================================================
+    # ------------------------------------------------------------------
+    # Build current configuration
+    # ------------------------------------------------------------------
 
-    if isinstance(
-        story_plan_data,
-        dict,
-    ):
-
-        with st.expander(
-            "🔧 View Structured AI Output",
-            expanded=False,
-        ):
-
-            st.json(
-                story_plan_data
-            )
-
-    # ======================================================
-    # DOWNLOAD
-    # ======================================================
-
-    st.divider()
-
-    st.subheader(
-        "💾 Export Blueprint"
+    config = _production_config(
+        str(research)
     )
 
-    download_col1, download_col2 = st.columns(2)
+    topic = config[
+        "topic"
+    ]
 
-    with download_col1:
+    if not topic:
 
-        st.download_button(
-            "📄 Download Markdown",
-            data=story_plan_text,
-            file_name="production_blueprint.md",
-            mime="text/markdown",
-            use_container_width=True,
+        st.warning(
+            "No current topic is available. Please select or enter the "
+            "topic again in the previous step before generating the blueprint."
         )
 
-    with download_col2:
+        return
 
-        st.download_button(
-            "📝 Download Text",
-            data=story_plan_text,
-            file_name="production_blueprint.txt",
-            mime="text/plain",
-            use_container_width=True,
+    st.info(
+        f"Current topic: **{topic}**"
+    )
+
+    # ------------------------------------------------------------------
+    # Debug / input visibility
+    # ------------------------------------------------------------------
+
+    with st.expander(
+        "🔧 Current Planner Inputs",
+        expanded=False,
+    ):
+
+        st.write(
+            {
+                "Topic": config[
+                    "topic"
+                ],
+
+                "Content Type": config[
+                    "content_type"
+                ],
+
+                "Target Audience": config[
+                    "audience"
+                ],
+
+                "Video Length": config[
+                    "duration"
+                ],
+
+                "Primary Goal": config[
+                    "goal"
+                ],
+
+                "Video Tone": config[
+                    "tone"
+                ],
+
+                "Narration Style": config[
+                    "voice_style"
+                ],
+
+                "Visual Style": config[
+                    "visual_style"
+                ],
+
+                "Background Music": config[
+                    "music_style"
+                ],
+
+                "Camera Style": config[
+                    "camera_style"
+                ],
+
+                "Main Character": config[
+                    "storytelling"
+                ].get(
+                    "main_character",
+                    "",
+                ),
+
+                "Story Theme": config[
+                    "storytelling"
+                ].get(
+                    "theme",
+                    "",
+                ),
+
+                "Characters": config[
+                    "storytelling"
+                ].get(
+                    "characters",
+                    [],
+                ),
+            }
         )
+
+    # =========================================================================
+    # GENERATE
+    # =========================================================================
+
+    if st.button(
+        "🚀 Generate Production Blueprint",
+        type="primary",
+        key="generate_story_blueprint",
+    ):
+
+        try:
+
+            # --------------------------------------------------------------
+            # Generate
+            # --------------------------------------------------------------
+
+            blueprint = generate_story_plan(
+                config
+            )
+
+            if not isinstance(
+                blueprint,
+                dict,
+            ):
+
+                raise ValueError(
+                    "Story Planner returned an invalid blueprint."
+                )
+
+            if not blueprint.get(
+                "topic"
+            ):
+
+                raise ValueError(
+                    "Generated blueprint has no topic."
+                )
+
+            scenes = blueprint.get(
+                "scenes",
+                [],
+            )
+
+            if len(scenes) != 6:
+
+                raise ValueError(
+                    "Expected exactly 6 scenes, "
+                    f"but received {len(scenes)}."
+                )
+
+            # --------------------------------------------------------------
+            # Make generated topic authoritative
+            # --------------------------------------------------------------
+
+            generated_topic = str(
+                blueprint[
+                    "topic"
+                ]
+            ).strip()
+
+            st.session_state[
+                "topic"
+            ] = generated_topic
+
+            st.session_state[
+                "research_topic"
+            ] = generated_topic
+
+            st.session_state[
+                "video_topic"
+            ] = generated_topic
+
+            # --------------------------------------------------------------
+            # CRITICAL FIX
+            #
+            # Clear ALL downstream state from previous project/topic.
+            # --------------------------------------------------------------
+
+            _clear_downstream_state()
+
+            # --------------------------------------------------------------
+            # Save new blueprint
+            # --------------------------------------------------------------
+
+            save_story_plan(
+                blueprint
+            )
+
+            st.session_state[
+                "story_plan"
+            ] = blueprint
+
+            st.session_state[
+                "story_plan_data"
+            ] = blueprint
+
+            # --------------------------------------------------------------
+            # Status
+            # --------------------------------------------------------------
+
+            st.success(
+                f"Generated for: "
+                f"**{blueprint.get('audience', '-')}** · "
+                f"**{blueprint.get('content_type', '-')}** · "
+                f"**{blueprint.get('duration', '-')}**"
+            )
+
+            st.success(
+                f"Fresh project state created for: "
+                f"**{generated_topic}**"
+            )
+
+            _render_blueprint(
+                blueprint
+            )
+
+        except Exception as exc:
+
+            st.error(
+                f"Story Planner failed: {exc}"
+            )
+
+            st.exception(
+                exc
+            )
+
+    # =========================================================================
+    # EXISTING BLUEPRINT
+    # =========================================================================
+
+    else:
+
+        existing = get_story_plan()
+
+        if existing:
+
+            st.caption(
+                "Showing the last generated blueprint. "
+                "Generate again after changing the topic or story settings."
+            )
+
+            _render_blueprint(
+                existing
+            )
+
+
+# ============================================================================
+# ROUTER COMPATIBILITY
+# ============================================================================
+
+def show() -> None:
+    show_story_planner()
+
+
+if __name__ == "__main__":
+    show_story_planner()

@@ -15,7 +15,7 @@ MAX_RESULTS = 8
 SEARCH_DEPTH = "advanced"
 
 # Maximum characters retained from each source.
-MAX_CONTENT_CHARS = 1200
+MAX_CONTENT_CHARS = 1800
 
 
 # ==========================================================
@@ -305,6 +305,7 @@ def search_research(
             include_answer=True,
 
             include_raw_content=False,
+            include_images=False,
         )
 
     except Exception as e:
@@ -362,10 +363,11 @@ def search_research(
         )
 
         content = clean_text(
-            item.get(
-                "content",
-                "",
-            )
+            item.get("content")
+            or item.get("raw_content")
+            or item.get("snippet")
+            or item.get("description")
+            or ""
         )
 
         tavily_score = item.get(
@@ -376,6 +378,9 @@ def search_research(
         if not title or not url:
 
             continue
+
+        if not content:
+            content = title
 
         domain = get_domain(
             url
@@ -434,13 +439,14 @@ def search_research(
             tavily_score,
         )
 
+        # Keep a valid search result even when Tavily did not return
+        # page text. This prevents a good search result from disappearing
+        # merely because the page extractor returned an empty snippet.
         sources.append(
             {
                 "title": title,
                 "url": url,
-                "content": content[
-                    :MAX_CONTENT_CHARS
-                ],
+                "content": content[:MAX_CONTENT_CHARS],
                 "score": tavily_score,
                 "quality_score": quality_score,
                 "domain": domain,

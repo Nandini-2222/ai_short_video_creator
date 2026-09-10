@@ -1,0 +1,6 @@
+file 'C:/Users/NANDINI/OneDrive/Documents/Youtube_Creator_studio/outputs/video/build/normalized_scene_01.mp4'
+file 'C:/Users/NANDINI/OneDrive/Documents/Youtube_Creator_studio/outputs/video/build/normalized_scene_02.mp4'
+file 'C:/Users/NANDINI/OneDrive/Documents/Youtube_Creator_studio/outputs/video/build/normalized_scene_03.mp4'
+file 'C:/Users/NANDINI/OneDrive/Documents/Youtube_Creator_studio/outputs/video/build/normalized_scene_04.mp4'
+file 'C:/Users/NANDINI/OneDrive/Documents/Youtube_Creator_studio/outputs/video/build/normalized_scene_05.mp4'
+file 'C:/Users/NANDINI/OneDrive/Documents/Youtube_Creator_studio/outputs/video/build/normalized_scene_06.mp4'

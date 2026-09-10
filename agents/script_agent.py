@@ -1,1397 +1,2252 @@
-import re
-
-from utils.ai_client import generate
-
-def _count_narration_words(script):
-    """
-    Count only spoken Narration text from the generated
-    production script.
-
-    Production instructions such as image prompts,
-    camera directions, editing notes, etc. are ignored.
-    """
-
-    narration_blocks = re.findall(
-        r"### Narration\s*\n(.*?)(?=\n### |\n## Scene |\Z)",
-        script,
-        flags=re.DOTALL | re.IGNORECASE
-    )
-
-    narration_text = " ".join(
-        block.strip()
-        for block in narration_blocks
-    )
-
-    if not narration_text:
-        return 0
-
-    return len(narration_text.split())
-
-
-def generate_script(
-    story_plan,
-    length,
-    tone,
-    audience,
-    content_style
-):
-    """
-    Convert the Story Planner Production Blueprint
-    into a complete YouTube production script.
-
-    The function signature is intentionally preserved
-    so the existing project architecture continues
-    to work without changes.
-    """
-
-    # ==========================================================
-    # DURATION SETTINGS
-    # ==========================================================
-
-    duration_rules = {
-
-        "30 Seconds": {
-            "words": "65–75",
-            "scenes": "3–4"
-        },
-
-        "60 Seconds": {
-            "words": "130–150",
-            "scenes": "4–6"
-        },
-
-        "90 Seconds": {
-            "words": "195–225",
-            "scenes": "5–7"
-        },
-
-        "3 Minutes": {
-            "words": "390–450",
-            "scenes": "6–9"
-        },
-
-        "5 Minutes": {
-            "words": "650–750",
-            "scenes": "8–12"
-        }
-    }
-
-    duration_info = duration_rules.get(
-        length,
-        {
-            "words": "130–150",
-            "scenes": "4–6"
-        }
-    )
-
-    # ==========================================================
-    # CONTENT TYPE RULES
-    # ==========================================================
-
-    content_rules = {
-
-        "Documentary": """
-DOCUMENTARY MODE
-
-Create a factual, cinematic documentary script.
-
-Priorities:
-
-• Verified information
-• Research-based narration
-• Clear context
-• Timeline and progression
-• Evidence
-• Statistics
-• Analysis
-• Balanced presentation
-
-Do NOT:
-
-• Invent characters
-• Invent dialogue
-• Invent fictional events
-• Turn real people into fictional characters
-• Use fantasy storytelling
-• Use Pixar, Disney, Anime, Ghibli, or cartoon styles
-  unless explicitly requested in the blueprint
-
-Visual direction should prefer:
-
-• Photorealistic documentary footage
-• Archival footage
-• Real-world locations
-• News-style graphics
-• Financial charts
-• Maps
-• Data visualizations
-• Product footage
-• B-roll
-• Cinematic real-world photography
-""",
-
-        "News": """
-NEWS MODE
-
-Create a concise news-style script.
-
-Priorities:
-
-• What happened
-• When it happened
-• Who is involved
-• Verified facts
-• Relevant numbers
-• Why it matters
-• What happens next
-
-Clearly attribute claims.
-
-Do not present rumors or speculation as confirmed facts.
-
-Visuals should use:
-
-• News graphics
-• Headlines
-• Charts
-• Maps
-• Real-world footage
-• Screenshots
-• Relevant B-roll
-""",
-
-        "Educational": """
-EDUCATIONAL MODE
-
-Create a clear teaching script.
-
-Priorities:
-
-• Explain the concept
-• Break complex information into simple ideas
-• Use examples
-• Use comparisons
-• Build understanding progressively
-• End with key takeaways
-
-Visuals should use:
-
-• Diagrams
-• Infographics
-• Charts
-• Screen demonstrations
-• Real-world examples
-• Simple animations where useful
-""",
-
-        "Explainer": """
-EXPLAINER MODE
-
-Create a structured explanatory video.
-
-Use:
-
-Problem
-→ Context
-→ Explanation
-→ Evidence
-→ Example
-→ Implication
-→ Conclusion
-
-Keep the explanation simple and engaging.
-
-Use diagrams, charts, B-roll and visual demonstrations.
-""",
-
-        "Commentary": """
-COMMENTARY MODE
-
-Create an analytical commentary script.
-
-Clearly separate:
-
-• Facts
-• Evidence
-• Analysis
-• Opinion
-
-Never disguise personal interpretation as established fact.
-
-Present reasonable counterpoints when relevant.
-""",
-
-        "Review": """
-REVIEW MODE
-
-Create a structured review.
-
-Cover:
-
-• What it is
-• Important features
-• Strengths
-• Weaknesses
-• Evidence
-• Comparison
-• Final assessment
-
-Do not invent product features or performance claims.
-""",
-
-        "Storytelling": """
-STORYTELLING MODE
-
-Create a cinematic narrative script.
-
-The Story Blueprint controls:
-
-• Characters
-• Character appearance
-• World
-• Conflict
-• Story progression
-• Emotional development
-• Ending
-
-Only use fictional characters and dialogue when they
-are present or explicitly requested in the Story Blueprint.
-
-Respect the selected visual style.
 """
-    }
+AI Creator Studio - Script Agent
 
-    selected_content_rules = content_rules.get(
-        content_style,
-        content_rules["Documentary"]
+Purpose:
+    Generate a 6-scene YouTube production script from the Story Planner
+    blueprint.
+
+Supports:
+    - Factual / documentary videos
+    - Character stories
+    - Story / short-film style videos
+    - 1-3 persistent characters
+    - Topic-specific narration
+    - Topic-specific visual prompts
+    - Topic-specific video prompts
+
+Public API:
+    generate_script(
+        story_plan,
+        length,
+        tone,
+        audience,
+        content_style
+    )
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Tuple
+
+import requests
+
+
+# ==========================================================
+# OLLAMA SETTINGS
+# ==========================================================
+
+OLLAMA_URL = "http://localhost:11434/api/generate"
+OLLAMA_MODEL = "qwen2.5:3b"
+
+OLLAMA_TIMEOUT_SECONDS = 90
+OLLAMA_NUM_PREDICT = 900
+OLLAMA_NUM_CTX = 2048
+
+
+# ==========================================================
+# DURATION SETTINGS
+# ==========================================================
+
+DURATION_RULES = {
+    "30 Seconds": (65, 75),
+    "60 Seconds": (130, 150),
+    "90 Seconds": (195, 225),
+    "3 Minutes": (390, 450),
+    "5 Minutes": (650, 750),
+}
+
+DEFAULT_RANGE = (130, 150)
+
+
+def _duration_range(length: str) -> Tuple[int, int]:
+    return DURATION_RULES.get(
+        _clean(length),
+        DEFAULT_RANGE,
     )
 
-    # ==========================================================
-    # VISUAL MODE
-    # ==========================================================
 
-    if content_style in [
-        "Documentary",
-        "News",
-        "Educational",
-        "Explainer",
-        "Commentary",
-        "Review"
+def _duration_each(length: str) -> str:
+    return {
+        "30 Seconds": "5-7 seconds",
+        "60 Seconds": "9-12 seconds",
+        "90 Seconds": "12-16 seconds",
+        "3 Minutes": "25-35 seconds",
+        "5 Minutes": "45-55 seconds",
+    }.get(
+        _clean(length),
+        "9-12 seconds",
+    )
+
+
+# ==========================================================
+# BASIC HELPERS
+# ==========================================================
+
+def _clean(value: Any) -> str:
+    if value is None:
+        return ""
+
+    text = str(value)
+
+    replacements = {
+        "\\:": ":",
+        "\\-": "-",
+        "\\'": "'",
+        '\\"': '"',
+        "\\,": ",",
+        "\\;": ";",
+    }
+
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+
+    return " ".join(text.split()).strip()
+
+
+def _word_count(text: str) -> int:
+    return len(_clean(text).split())
+
+
+def _remove_markdown_fences(text: str) -> str:
+    value = _clean(text)
+
+    value = re.sub(
+        r"^```(?:text|markdown)?\s*",
+        "",
+        value,
+        flags=re.I,
+    )
+
+    value = re.sub(
+        r"\s*```$",
+        "",
+        value,
+    )
+
+    return _clean(value)
+
+
+def _remove_noise(value: Any) -> str:
+    text = _clean(value)
+
+    if not text:
+        return ""
+
+    text = re.sub(
+        r"https?://\S+",
+        "",
+        text,
+    )
+
+    return _clean(text)
+
+
+def _sentence_list(text: str) -> List[str]:
+    text = _clean(text)
+
+    if not text:
+        return []
+
+    return [
+        _clean(x)
+        for x in re.split(
+            r"(?<=[.!?])\s+",
+            text,
+        )
+        if _clean(x)
+    ]
+
+
+# ==========================================================
+# SCENE EXTRACTION
+# ==========================================================
+
+def _scene_number(
+    scene: Dict[str, Any],
+    fallback: int,
+) -> int:
+
+    value = scene.get(
+        "scene_number",
+        scene.get(
+            "scene",
+            fallback,
+        ),
+    )
+
+    try:
+        return int(value)
+    except Exception:
+        return fallback
+
+
+def _extract_scenes(
+    story_plan: Any,
+) -> List[Dict[str, Any]]:
+
+    # ------------------------------------------------------
+    # Normal Story Planner dictionary
+    # ------------------------------------------------------
+
+    if isinstance(story_plan, dict):
+
+        raw = story_plan.get(
+            "scenes",
+            [],
+        )
+
+        if isinstance(raw, list):
+
+            result = [
+                item
+                for item in raw
+                if isinstance(item, dict)
+            ]
+
+            result.sort(
+                key=lambda x: _scene_number(
+                    x,
+                    999,
+                )
+            )
+
+            return result
+
+    # ------------------------------------------------------
+    # Markdown fallback
+    # ------------------------------------------------------
+
+    text = _clean(story_plan)
+
+    if not text:
+        return []
+
+    matches = list(
+        re.finditer(
+            r"(?im)^##\s*Scene\s+(\d+)\s*$",
+            text,
+        )
+    )
+
+    scenes: List[Dict[str, Any]] = []
+
+    def field(
+        block: str,
+        name: str,
+    ) -> str:
+
+        found = re.search(
+            rf"(?ims)^###\s*{re.escape(name)}\s*$"
+            rf"\s*(.*?)(?=^###\s|\Z)",
+            block,
+        )
+
+        if not found:
+            return ""
+
+        return _clean(
+            found.group(1)
+        )
+
+    for index, match in enumerate(matches):
+
+        start = match.end()
+
+        end = (
+            matches[index + 1].start()
+            if index + 1 < len(matches)
+            else len(text)
+        )
+
+        block = text[start:end]
+
+        scenes.append(
+            {
+                "scene_number": int(
+                    match.group(1)
+                ),
+                "title": field(
+                    block,
+                    "Scene Title",
+                ),
+                "purpose": field(
+                    block,
+                    "Purpose",
+                ),
+                "information": field(
+                    block,
+                    "Information",
+                ),
+                "visual": (
+                    field(
+                        block,
+                        "Visual Description",
+                    )
+                    or
+                    field(
+                        block,
+                        "Visuals",
+                    )
+                ),
+                "transition": field(
+                    block,
+                    "Transition",
+                ),
+                "visual_prompt": field(
+                    block,
+                    "Image Prompt",
+                ),
+                "video_prompt": field(
+                    block,
+                    "Video Prompt",
+                ),
+            }
+        )
+
+    return scenes
+
+
+# ==========================================================
+# STORY DATA
+# ==========================================================
+
+def _storytelling_data(
+    story_plan: Any,
+) -> Dict[str, Any]:
+
+    if not isinstance(
+        story_plan,
+        dict,
+    ):
+        return {}
+
+    data = story_plan.get(
+        "storytelling"
+    )
+
+    return (
+        data
+        if isinstance(data, dict)
+        else {}
+    )
+
+
+# ==========================================================
+# CHARACTER EXTRACTION
+# ==========================================================
+
+def _extract_characters(
+    story_plan: Any,
+) -> List[Dict[str, str]]:
+
+    candidates = None
+
+    if isinstance(
+        story_plan,
+        dict,
+    ):
+
+        storytelling = _storytelling_data(
+            story_plan
+        )
+
+        candidates = (
+            storytelling.get(
+                "characters"
+            )
+            or story_plan.get(
+                "characters"
+            )
+            or story_plan.get(
+                "character_bible"
+            )
+        )
+
+    if isinstance(
+        candidates,
+        dict,
+    ):
+        candidates = list(
+            candidates.values()
+        )
+
+    if not isinstance(
+        candidates,
+        list,
+    ):
+        candidates = []
+
+    characters = []
+
+    for item in candidates[:3]:
+
+        if isinstance(
+            item,
+            dict,
+        ):
+
+            name = _clean(
+                item.get("name")
+            )
+
+            role = _clean(
+                item.get("role")
+            )
+
+            personality = _clean(
+                item.get("personality")
+            )
+
+            appearance = _clean(
+                item.get("appearance")
+            )
+
+            clothing = _clean(
+                item.get("clothing")
+                or item.get("accessories")
+                or item.get(
+                    "clothing_accessories"
+                )
+            )
+
+        else:
+
+            name = _clean(item)
+
+            role = ""
+            personality = ""
+            appearance = ""
+            clothing = ""
+
+        if name:
+
+            characters.append(
+                {
+                    "name": name,
+                    "role": role,
+                    "personality": personality,
+                    "appearance": appearance,
+                    "clothing": clothing,
+                }
+            )
+
+    # ------------------------------------------------------
+    # Scene-level character fallback
+    # ------------------------------------------------------
+
+    if (
+        not characters
+        and isinstance(
+            story_plan,
+            dict,
+        )
+    ):
+
+        for scene in _extract_scenes(
+            story_plan
+        ):
+
+            raw = scene.get(
+                "characters"
+            )
+
+            if not isinstance(
+                raw,
+                list,
+            ):
+                continue
+
+            for item in raw[:3]:
+
+                if (
+                    isinstance(
+                        item,
+                        dict,
+                    )
+                    and _clean(
+                        item.get("name")
+                    )
+                ):
+
+                    characters.append(
+                        {
+                            "name": _clean(
+                                item.get(
+                                    "name"
+                                )
+                            ),
+                            "role": _clean(
+                                item.get(
+                                    "role"
+                                )
+                            ),
+                            "personality": _clean(
+                                item.get(
+                                    "personality"
+                                )
+                            ),
+                            "appearance": _clean(
+                                item.get(
+                                    "appearance"
+                                )
+                            ),
+                            "clothing": _clean(
+                                item.get(
+                                    "clothing"
+                                )
+                                or item.get(
+                                    "accessories"
+                                )
+                            ),
+                        }
+                    )
+
+            break
+
+    # ------------------------------------------------------
+    # Remove duplicates
+    # ------------------------------------------------------
+
+    unique = []
+    seen = set()
+
+    for character in characters:
+
+        key = character[
+            "name"
+        ].lower()
+
+        if key not in seen:
+
+            seen.add(key)
+
+            unique.append(
+                character
+            )
+
+    return unique[:3]
+
+
+# ==========================================================
+# STORY MODE DETECTION
+# ==========================================================
+
+def _is_story_mode(
+    content_style: str,
+    story_plan: Any,
+) -> bool:
+
+    style = _clean(
+        content_style
+    ).lower()
+
+    story_keywords = [
+        "character story",
+        "story",
+        "short film",
+        "storytelling",
+        "fiction",
+        "drama",
+        "roleplay",
+        "role play",
+        "skit",
+        "animated story",
+    ]
+
+    if any(
+        keyword in style
+        for keyword in story_keywords
+    ):
+        return True
+
+    characters = _extract_characters(
+        story_plan
+    )
+
+    if characters:
+
+        data = _storytelling_data(
+            story_plan
+        )
+
+        mode = _clean(
+            data.get("mode")
+        ).lower()
+
+        if (
+            "story" in mode
+            or "character" in mode
+            or "film" in mode
+        ):
+            return True
+
+    return False
+
+
+# ==========================================================
+# SCENE HELPERS
+# ==========================================================
+
+def _scene_information(
+    scene: Dict[str, Any],
+) -> str:
+
+    return _remove_noise(
+        scene.get("information")
+        or scene.get("claim")
+        or scene.get("narration")
+        or scene.get("event")
+        or scene.get("action")
+        or scene.get("story")
+        or scene.get("description")
+        or ""
+    )
+
+
+def _scene_visual(
+    scene: Dict[str, Any],
+) -> str:
+
+    visual = _remove_noise(
+        scene.get(
+            "visual"
+        )
+        or scene.get(
+            "visuals"
+        )
+        or scene.get(
+            "visual_description"
+        )
+        or ""
+    )
+
+    if not visual:
+        return (
+            "A child-friendly scene "
+            "showing the story action clearly."
+        )
+
+    # Remove oversized character-bible blocks
+    # if Story Planner included them.
+    visual = re.sub(
+        r"(?is)Character bible:.*?(?=Scene\s+\d+\s*:|$)",
+        "",
+        visual,
+    )
+
+    visual = re.sub(
+        r"(?is)All listed characters must keep.*",
+        "",
+        visual,
+    )
+
+    visual = _clean(
+        visual
+    )
+
+    return (
+        visual
+        or
+        "A child-friendly scene "
+        "showing the story action clearly."
+    )
+
+
+# ==========================================================
+# COMPACT BLUEPRINT
+# ==========================================================
+
+def _compact_blueprint(
+    story_plan: Any,
+    length: str,
+    tone: str,
+    audience: str,
+    content_style: str,
+) -> Dict[str, Any]:
+
+    if isinstance(
+        story_plan,
+        dict,
+    ):
+
+        topic = _clean(
+            story_plan.get(
+                "topic"
+            )
+        )
+
+        goal = _clean(
+            story_plan.get(
+                "goal"
+            )
+        )
+
+        hook = _clean(
+            story_plan.get(
+                "hook"
+            )
+        )
+
+        story = _clean(
+            story_plan.get(
+                "story"
+            )
+            or story_plan.get(
+                "story_overview"
+            )
+        )
+
+        ending = _clean(
+            story_plan.get(
+                "ending"
+            )
+            or story_plan.get(
+                "conclusion"
+            )
+        )
+
+    else:
+
+        topic = ""
+        goal = ""
+        hook = ""
+        story = ""
+        ending = ""
+
+    raw_scenes = _extract_scenes(
+        story_plan
+    )
+
+    scenes = []
+
+    for index, scene in enumerate(
+        raw_scenes,
+        1,
+    ):
+
+        scenes.append(
+            {
+                "scene": _scene_number(
+                    scene,
+                    index,
+                ),
+                "title": _clean(
+                    scene.get(
+                        "title"
+                    )
+                    or scene.get(
+                        "name"
+                    )
+                    or scene.get(
+                        "purpose"
+                    )
+                ),
+                "purpose": _clean(
+                    scene.get(
+                        "purpose"
+                    )
+                ),
+                "information": _scene_information(
+                    scene
+                ),
+                "visual": _scene_visual(
+                    scene
+                ),
+                "transition": _clean(
+                    scene.get(
+                        "transition"
+                    )
+                ),
+            }
+        )
+
+    characters = _extract_characters(
+        story_plan
+    )
+
+    story_mode = _is_story_mode(
+        content_style,
+        story_plan,
+    )
+
+    # Strong recognition from planner.
+    if characters:
+
+        data = _storytelling_data(
+            story_plan
+        )
+
+        mode = _clean(
+            data.get("mode")
+        ).lower()
+
+        if (
+            "story" in mode
+            or "character" in mode
+            or "film" in mode
+        ):
+            story_mode = True
+
+    return {
+        "topic": topic,
+        "goal": goal,
+        "hook": hook,
+        "story": story,
+        "ending": ending,
+        "length": (
+            _clean(length)
+            or "60 Seconds"
+        ),
+        "tone": (
+            _clean(tone)
+            or "Natural"
+        ),
+        "audience": (
+            _clean(audience)
+            or "General Viewers"
+        ),
+        "content_style": (
+            _clean(content_style)
+            or "Documentary"
+        ),
+        "story_mode": story_mode,
+        "characters": characters,
+        "scenes": scenes,
+    }
+
+
+# ==========================================================
+# CHARACTER BIBLE
+# ==========================================================
+
+def _character_bible(
+    blueprint: Dict[str, Any],
+) -> str:
+
+    characters = blueprint.get(
+        "characters",
+        [],
+    )
+
+    if not characters:
+        return (
+            "No explicit character "
+            "bible was supplied."
+        )
+
+    parts = []
+
+    for index, character in enumerate(
+        characters,
+        1,
+    ):
+
+        parts.append(
+            f"Character {index}: "
+            f"{character['name']}; "
+            f"role: "
+            f"{character['role'] or 'not specified'}; "
+            f"personality: "
+            f"{character['personality'] or 'not specified'}; "
+            f"appearance: "
+            f"{character['appearance'] or 'not specified'}; "
+            f"clothing/accessories: "
+            f"{character['clothing'] or 'not specified'}."
+        )
+
+    return " ".join(parts)
+
+
+# ==========================================================
+# SCENE PACKET
+# ==========================================================
+
+def _scene_packet(
+    blueprint: Dict[str, Any],
+) -> str:
+
+    lines = []
+
+    for scene in blueprint[
+        "scenes"
     ]:
 
-        visual_mode = """
-REAL-WORLD VISUAL MODE
+        lines.append(
+            f"SCENE {scene['scene']}: "
+            f"title={scene['title'] or 'not specified'}; "
+            f"purpose={scene['purpose'] or 'not specified'}; "
+            f"information={scene['information'] or 'not specified'}; "
+            f"visual={scene['visual'] or 'not specified'}"
+        )
 
-Use realistic visual language.
+    return "\n".join(lines)
 
-Preferred styles:
 
-• Photorealistic
-• Cinematic documentary
-• Editorial photography
-• Real-world B-roll
-• Archival style
-• Professional broadcast graphics
-• Data visualization
-• Infographics
+# ==========================================================
+# OLLAMA
+# ==========================================================
 
-Do NOT automatically use:
+def _call_ollama(
+    prompt: str,
+) -> str:
 
-• Pixar
-• Disney
-• DreamWorks
-• Ghibli
-• Anime
-• Cartoon
-• Fantasy CGI
+    payload = {
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "options": {
+            "temperature": 0.65,
+            "top_p": 0.90,
+            "num_predict": OLLAMA_NUM_PREDICT,
+            "num_ctx": OLLAMA_NUM_CTX,
+        },
+    }
 
-unless the Story Blueprint explicitly requests such a style.
+    print(
+        f"[SCRIPT AGENT] Calling Ollama "
+        f"{OLLAMA_MODEL}..."
+    )
+
+    response = requests.post(
+        OLLAMA_URL,
+        json=payload,
+        timeout=OLLAMA_TIMEOUT_SECONDS,
+    )
+
+    response.raise_for_status()
+
+    data = response.json()
+
+    result = _clean(
+        data.get(
+            "response"
+        )
+    )
+
+    if not result:
+        raise RuntimeError(
+            "Ollama returned an empty response."
+        )
+
+    return result
+
+
+# ==========================================================
+# PROMPT
+# ==========================================================
+
+def _build_prompt(
+    blueprint: Dict[str, Any],
+) -> str:
+
+    minimum, maximum = _duration_range(
+        blueprint["length"]
+    )
+
+    scene_count = len(
+        blueprint["scenes"]
+    )
+
+    characters = _character_bible(
+        blueprint
+    )
+
+    scene_packet = _scene_packet(
+        blueprint
+    )
+
+    if blueprint[
+        "story_mode"
+    ]:
+
+        mode_rules = f"""
+CHARACTER STORY MODE
+
+This is a FICTIONAL STORY.
+
+CENTRAL TOPIC:
+{blueprint['topic']}
+
+The topic is the actual subject of the story.
+
+CRITICAL RULES:
+
+1. Build a real story ABOUT the topic.
+
+2. Do NOT replace the topic with a random generic adventure.
+
+3. Do NOT use the old red-kite story.
+
+4. Do NOT use a kite, bird, tree-climbing rescue,
+   lost toy, or unrelated adventure unless the topic
+   itself specifically requires it.
+
+5. The topic must affect the actual events of every
+   relevant scene.
+
+6. Use the exact character names from the character bible.
+
+7. Never replace the characters with Maya, Tara, Alex,
+   Ananya, etc.
+
+8. Keep all character identities consistent.
+
+9. Use the supplied personalities and roles.
+
+10. The story should have:
+    discovery -> problem -> plan -> action ->
+    challenge -> resolution.
+
+11. Each scene must move the story forward.
+
+12. The central object/problem must be specific to
+    the topic.
+
+13. If the topic is:
+    "A Girl Builds a Tiny Weather Station"
+
+    the story should actually involve:
+    building the weather station,
+    sensors/instruments,
+    observing weather,
+    collecting measurements,
+    a weather-related challenge,
+    and learning from the results.
+
+14. Do NOT turn a fictional story into a documentary.
+
+15. Fictional plot events are allowed.
+
+16. Dialogue may be used naturally.
+
+17. Every scene must contain meaningful narration.
+
+18. Do not use generic filler such as:
+    "something unusual happened",
+    "the situation changed",
+    "the problem became clear",
+    "they learned something important".
+
+Instead, describe the actual event.
 """
 
     else:
 
-        visual_mode = """
-STORY VISUAL MODE
-
-Follow the visual style specified by the
-Story Blueprint.
-
-Maintain complete consistency for:
-
-• Character appearance
-• Clothing
-• Hairstyle
-• Age
-• Environment
-• Props
-• Lighting
-• Color palette
-• Art style
-"""
-    # ==========================================================
-    # MASTER PROMPT
-    # ==========================================================
-
-    prompt = f"""
-You are an expert YouTube Script Producer,
-Documentary Writer,
-Visual Director,
-and Production Script Specialist.
-
-Your job is to convert the Production Blueprint
-below into a complete YouTube production script.
-
-You are NOT the Story Planner.
-
-You MUST follow the Production Blueprint.
-
-==================================================
-PRODUCTION BLUEPRINT
-==================================================
-
-{story_plan}
-
-==================================================
-PROJECT SETTINGS
-==================================================
-
-Content Type:
-{content_style}
-
-Target Audience:
-{audience}
-
-Tone:
-{tone}
-
-Requested Length:
-{length}
-
-Target Narration:
-{duration_info["words"]} words
-
-Recommended Scenes:
-{duration_info["scenes"]}
-
-==================================================
-CONTENT TYPE INSTRUCTIONS
-==================================================
-
-{selected_content_rules}
-
-==================================================
-VISUAL MODE
-==================================================
-
-{visual_mode}
-
-==================================================
-FACT AND ACCURACY RULES
-==================================================
-
-These rules are extremely important.
-
-1. Use ONLY information contained in the
-   Production Blueprint.
-
-2. Do NOT invent statistics.
-
-3. Do NOT invent financial figures.
-
-4. Do NOT invent dates.
-
-5. Do NOT invent events.
-
-6. Do NOT invent quotes.
-
-7. Do NOT invent dialogue for real people.
-
-8. Do NOT turn analysis into established fact.
-
-9. Do NOT turn speculation into fact.
-
-10. Do NOT turn rumors into confirmed events.
-
-11. Preserve uncertainty from the Production Blueprint.
-
-12. If the blueprint contains a Fact-Check Notes
-    section, follow it exactly.
-
-13. If two figures conflict, do not silently
-    choose one.
-
-14. If a claim is marked as unverified, attribute
-    it or avoid presenting it as fact.
-
-15. Preserve the meaning of statistics.
-
-16. Never change the unit of a number.
-
-17. Never change billion into trillion.
-
-18. Never change million into billion.
-
-19. Always preserve currency symbols.
-
-20. Use readable financial formatting.
-
-Correct:
-
-$7.81 billion
-$18.4 billion
-$541 million
-12 million subscribers
-92%
-
-Incorrect:
-
-7.81billion
-18.4billion
-541M without context
-$7.81 trillion
-
-
-# NUMBER AND TECHNICAL NAME RULES
-
-21. Preserve technical model names, product names,
-    version numbers, dates, percentages, currencies,
-    and statistics exactly as written in the
-    Production Blueprint.
-
-22. Do NOT convert technical version numbers
-    into words.
-
-23. Do NOT convert dates into spoken-word formats.
-
-24. Do NOT convert statistics into different
-    numerical formats.
-
-Correct:
-
-Claude Opus 4.7
-Claude Mythos 5
-141,006
-July 23
-July 27
-July 31
-92%
-
-Incorrect:
-
-Claude Opus point seven
-Claude Mythos five
-one hundred forty-one thousand six
-July twenty-third
-July twenty-seventh
-July thirty-first
-ninety-two percent
-
-25. The Narration must preserve the exact written
-    technical names and numerical forms from the
-    Production Blueprint.
-
-26. Do NOT change the meaning, precision, unit,
-    or format of any important number.
-
-27. If a number appears in the Production Blueprint,
-    preserve that number rather than estimating,
-    rounding, expanding, or replacing it.
-
-
-# INTERPRETATION AND UNCERTAINTY RULES
-
-28. Do NOT turn implications, recommendations,
-    concerns, or future discussions into
-    established conclusions.
-
-29. If the Production Blueprint describes something
-    as a debate, concern, possibility, recommendation,
-    or future consideration, preserve that uncertainty.
-
-30. Do NOT use stronger language such as:
-
-"this proves"
-"this demands"
-"this will cause"
-"this forces"
-"this requires"
-
-unless the Production Blueprint explicitly
-supports that wording.
-
-31. Prefer neutral wording such as:
-
-"the incident adds to broader debates..."
-"the incident raises questions..."
-"experts have called for..."
-"the issue has prompted discussion..."
-
-32. Do NOT exaggerate the significance of an event.
-
-33. Do NOT describe an AI system as conscious,
-    sentient, malicious, intentional, or rogue
-    unless the Production Blueprint explicitly
-    establishes that fact.
-
-34. If the Production Blueprint says an event
-    resulted from a configuration error,
-    testing failure, misunderstanding, or other
-    operational issue, preserve that explanation.
-
-35. Preserve attribution when presenting opinions,
-    expert assessments, interpretations, or claims.
-
-==================================================
-DURATION RULES
-==================================================
-
-The requested video length is:
-
-{length}
-
-Target narration:
-
-{duration_info["words"]} words.
-
-
-==================================================
-HARD NARRATION WORD LIMIT
-==================================================
-
-The narration word count is a HARD REQUIREMENT.
-
-Requested Length:
-{length}
-
-Target Narration:
-{duration_info["words"]} words.
-
-ONLY spoken Narration sections count toward
-the narration word limit.
-
-Do NOT count:
-
-• Scene titles
-• Purpose
-• Estimated Duration
-• Voice Over Style
-• Dialogue
-• Character Actions
-• Facial Expressions
-• Body Language
-• Environment Details
-• Visual Description
-• Camera Shot
-• Camera Movement
-• Lighting
-• Color Palette
-• Background Music
-• Sound Effects
-• Image Prompt
-• Video Prompt
-• Negative Prompt
-• Transition
-• Editing Notes
-• Emotion
-
-For a 60-second script:
-
-The TOTAL spoken narration across ALL scenes
-must be approximately 130–150 words.
-
-For other durations:
-
-30 Seconds → 65–75 words
-60 Seconds → 130–150 words
-90 Seconds → 195–225 words
-3 Minutes → 390–450 words
-5 Minutes → 650–750 words
-
-Do NOT write 130–150 words PER SCENE.
-
-The target applies to the TOTAL narration.
-
-Before returning the final script, silently count
-the words inside every Narration section.
-
-If the total is above the target range,
-rewrite and shorten the narration.
-
-If the total is below the target range,
-add useful information ONLY when supported
-by the Production Blueprint.
-
-Never sacrifice factual accuracy to reach
-the word count.
-
-==================================================
-RETENTION RULES
-==================================================
-
-Create a strong opening.
-
-The first scene should establish:
-
-• The main subject
-• The central question or tension
-• Why the viewer should continue watching
-
-Use natural retention techniques:
-
-• Questions
-• Reveals
-• Contrasts
-• Surprising facts
-• Important consequences
-
-Do NOT use fake suspense.
-
-Do NOT claim something is a "secret"
-unless the blueprint explicitly establishes it.
-
-Do NOT use misleading clickbait language.
-
-==================================================
-SCRIPT STRUCTURE
-==================================================
-
-Use EXACTLY this structure:
-
-# Final Production Script
-
-## Scene 1
-
-### Scene Title
-
-### Purpose
-
-### Estimated Duration
-
-### Narration
-
-### Voice Over Style
-
-### Dialogue
-
-### Character Actions
-
-### Facial Expressions
-
-### Body Language
-
-### Environment Details
-
-### Visual Description
-
-### Camera Shot
-
-### Camera Movement
-
-### Lighting
-
-### Color Palette
-
-### Background Music
-
-### Sound Effects
-
-### Image Prompt
-
-### Video Prompt
-
-### Negative Prompt
-
-### Transition
-
-### Editing Notes
-
-### Emotion
-
-Then continue:
-
-## Scene 2
-
-## Scene 3
-
-## Scene 4
-
-etc.
-
-==================================================
-NARRATION
-==================================================
-
-Narration must sound natural when spoken aloud.
-
-Use:
-
-• Simple English
-• Short sentences
-• Natural pauses
-• Strong clarity
-• Appropriate pacing
-• Audience-friendly language
-
-Do NOT sound like a research paper.
-
-Do NOT use unnecessary filler.
-
-Do NOT repeat the same fact.
-
-Do NOT write excessive exposition.
-
-==================================================
-VOICE OVER
-==================================================
-
-Describe:
-
-• Voice type
-• Speed
-• Energy
-• Emotion
-• Pauses
-
-For example:
-
-Professional documentary narrator
-Calm but authoritative
-Moderate pacing
-Slight emphasis on key statistics
-
-Do NOT imitate a specific living person's voice.
-
-==================================================
-DIALOGUE
-==================================================
-
-For Documentary, News, Educational,
-Explainer, Commentary and Review:
-
-Use:
-
-"None"
-
-unless the Production Blueprint explicitly
-contains approved dialogue or quotations.
-
-Do NOT invent dialogue for real people.
-
-For Storytelling:
-
-Use dialogue only when supported by
-the Story Blueprint.
-
-==================================================
-IMAGE PROMPT
-==================================================
-
-Generate ONE detailed image-generation prompt
-for every scene.
-
-The image prompt must match the content type.
-
-For Documentary:
-
-Use:
-
-• Photorealistic documentary
-• Real-world environment
-• Editorial composition
-• Cinematic lighting
-• Realistic materials
-• Appropriate camera lens
-• Professional composition
-• Accurate visual context
-
-For News:
-
-Use:
-
-• Broadcast-news visual language
-• Realistic locations
-• News graphics
-• Editorial imagery
-
-For Educational:
-
-Use:
-
-• Clear diagrams
-• Infographics
-• Real-world examples
-• Educational visualization
-
-For Storytelling:
-
-Use the exact character and world
-information from the blueprint.
-
-Do NOT add Pixar, Disney, Anime,
-Ghibli or other animation styles unless
-explicitly requested.
-
-Every prompt should contain:
-
-Subject
-Environment
-Composition
-Camera
-Lens
-Lighting
-Color Palette
-Visual Style
-Aspect Ratio
-
-==================================================
-VIDEO PROMPT
-==================================================
-
-Generate ONE cinematic video-generation prompt
-for every scene.
-
-Include only movement appropriate to the scene.
-
-Include:
-
-• Camera movement
-• Subject movement
-• Environmental movement
-• Lighting changes
-• Atmospheric motion
-• Background activity
-• Cinematic pacing
-
-Do NOT automatically add:
-
-• Magic
-• Fire
-• Smoke
-• Fantasy particles
-• Supernatural effects
-
-unless appropriate to the content.
-
-==================================================
-NEGATIVE PROMPT
-==================================================
-
-Use a suitable negative prompt.
-
-For real-world content include:
-
-low quality,
-blurry,
-distorted,
-deformed,
-duplicate objects,
-incorrect anatomy,
-artifacts,
-text,
-watermark,
-logo,
-oversaturated,
-unrealistic proportions,
-fake-looking environment
-
-For Storytelling, additionally include
-any relevant unwanted visual characteristics.
-
-==================================================
-CAMERA
-==================================================
-
-Use professional camera language.
-
-Possible shots:
-
-Wide Shot
-Extreme Wide Shot
-Medium Shot
-Close Up
-Extreme Close Up
-Over Shoulder
-POV
-Drone
-Tracking
-Push In
-Pull Out
-Pan
-Tilt
-Orbit
-
-Choose only shots appropriate to the scene.
-
-==================================================
-LIGHTING
-==================================================
-
-Use appropriate lighting.
-
-Examples:
-
-Natural Daylight
-Soft Key Light
-Studio Lighting
-Golden Hour
-Blue Hour
-Night Lighting
-Neon
-Volumetric Light
-Soft Rim Light
-High Contrast
-
-Do not automatically use dramatic lighting
-for every scene.
-
-==================================================
-AUDIO
-==================================================
-
-Recommend:
-
-• Background Music
-• Sound Effects
-• Ambient Audio
-
-Audio should match the content.
-
-For Documentary:
-
-• Cinematic documentary score
-• Subtle impacts
-• Environmental ambience
-• Professional transitions
-
-Do not overuse dramatic effects.
-
-==================================================
-EDITING
-==================================================
-
-Recommend appropriate:
-
-• Cuts
-• Match Cuts
-• Crossfades
-• Push-ins
-• Motion Graphics
-• Data Animations
-• Text Highlights
-• B-roll transitions
-• Speed changes where appropriate
-
-Do not use a flashy transition every few seconds.
-
-==================================================
-CTA
-==================================================
-
-Use the CTA from the Production Blueprint.
-
-If no CTA exists:
-
-Do NOT invent one.
-
-Use:
-
-"None"
-
-==================================================
-FINAL QUALITY CHECK
-==================================================
-
-Before returning the script, silently check:
-
-✓ Correct content type
-✓ Correct duration
-✓ Correct narration word count
-✓ No invented facts
-✓ No invented statistics
-✓ No invented quotes
-✓ No unsupported claims
-✓ No Pixar/Disney leakage in non-storytelling content
-✓ No fictional characters in documentary content
-✓ Consistent terminology
-✓ Correct financial formatting
-✓ Correct scene order
-✓ Blueprint followed
-✓ CTA preserved
-
-==================================================
-
-Return ONLY the completed script.
-
-Do not explain your reasoning.
-
-Do not add notes outside the script.
+        mode_rules = """
+FACTUAL / DOCUMENTARY MODE
+
+Use ONLY information supplied by the Story Planner.
+
+Do not invent:
+- facts
+- dates
+- statistics
+- people
+- locations
+- quotes
+- scientific claims
+- historical events
+
+Do not create fictional dialogue.
 """
 
-    # ==========================================================
-    # GENERATE SCRIPT
-    # ==========================================================
+    return f"""
+You are an expert YouTube Shorts script writer.
+
+Create a complete six-scene spoken script.
+
+TOPIC:
+{blueprint['topic']}
+
+CONTENT STYLE:
+{blueprint['content_style']}
+
+AUDIENCE:
+{blueprint['audience']}
+
+TONE:
+{blueprint['tone']}
+
+GOAL:
+{blueprint['goal']}
+
+VIDEO LENGTH:
+{blueprint['length']}
+
+TOTAL SPOKEN WORD TARGET:
+{minimum}-{maximum}
+
+NUMBER OF SCENES:
+{scene_count}
+
+HOOK:
+{blueprint['hook']}
+
+STORY OVERVIEW:
+{blueprint['story']}
+
+ENDING:
+{blueprint['ending']}
+
+CHARACTER BIBLE:
+{characters}
+
+STORY PLANNER SCENES:
+{scene_packet}
+
+{mode_rules}
+
+GENERAL RULES:
+
+- Write natural spoken English.
+- Make the narration engaging.
+- Do not mention Story Planner.
+- Do not mention blueprint.
+- Do not mention AI.
+- Do not mention metadata.
+- Do not mention word count.
+- Do not mention prompts.
+- Do not repeat sentences.
+- Do not use generic template stories.
+- Exactly {scene_count} scenes.
+- Each scene must have narration.
+- Keep the total narration around
+  {minimum}-{maximum} words.
+
+RETURN ONLY THIS FORMAT:
+
+SCENE 1:
+NARRATION: ...
+DIALOGUE: ...
+
+SCENE 2:
+NARRATION: ...
+DIALOGUE: ...
+
+SCENE 3:
+NARRATION: ...
+DIALOGUE: ...
+
+SCENE 4:
+NARRATION: ...
+DIALOGUE: ...
+
+SCENE 5:
+NARRATION: ...
+DIALOGUE: ...
+
+SCENE 6:
+NARRATION: ...
+DIALOGUE: ...
+
+For factual videos:
+DIALOGUE: NONE
+""".strip()
+
+
+# ==========================================================
+# PARSER
+# ==========================================================
+
+def _parse_output(
+    text: str,
+    expected: int,
+) -> Tuple[
+    List[str],
+    List[str],
+]:
+
+    value = _remove_markdown_fences(
+        text
+    )
+
+    matches = list(
+        re.finditer(
+            r"(?im)(?:^|\n)\s*SCENE\s+(\d+)\s*:\s*",
+            value,
+        )
+    )
+
+    if len(matches) != expected:
+        return [], []
+
+    narrations = []
+    dialogues = []
+
+    for index, match in enumerate(
+        matches
+    ):
+
+        number = int(
+            match.group(1)
+        )
+
+        if number != index + 1:
+            return [], []
+
+        start = match.end()
+
+        end = (
+            matches[index + 1].start()
+            if index + 1 < len(matches)
+            else len(value)
+        )
+
+        block = value[
+            start:end
+        ]
+
+        narration_match = re.search(
+            r"(?is)NARRATION\s*:\s*(.*?)(?=\n\s*DIALOGUE\s*:|\Z)",
+            block,
+        )
+
+        dialogue_match = re.search(
+            r"(?is)DIALOGUE\s*:\s*(.*?)(?=\Z)",
+            block,
+        )
+
+        narration = (
+            _clean(
+                narration_match.group(1)
+            )
+            if narration_match
+            else ""
+        )
+
+        dialogue = (
+            _clean(
+                dialogue_match.group(1)
+            )
+            if dialogue_match
+            else ""
+        )
+
+        if dialogue.upper() == "NONE":
+            dialogue = ""
+
+        narrations.append(
+            narration
+        )
+
+        dialogues.append(
+            dialogue
+        )
+
+    return (
+        narrations,
+        dialogues,
+    )
+
+
+# ==========================================================
+# VALIDATION
+# ==========================================================
+
+def _topic_words(topic: str) -> List[str]:
+    """Return meaningful words from the current topic."""
+    words = re.findall(r"[A-Za-z0-9]+", _clean(topic).lower())
+    stop = {
+        "a", "an", "the", "who", "that", "this", "and", "of",
+        "to", "from", "with", "for", "in", "on", "is", "are",
+        "was", "were", "girl", "boy", "young", "person", "kid",
+        "kids", "child", "children",
+    }
+    return [w for w in words if w not in stop and len(w) > 2]
+
+
+def _legacy_story_detected(
+    narrations: List[str],
+    blueprint: Dict[str, Any],
+) -> bool:
+    """Reject the known old kite/bird story when the current topic is unrelated."""
+    text = _clean(" ".join(narrations)).lower()
+    topic = _clean(blueprint.get("topic", "")).lower()
+
+    legacy_terms = {
+        "kite", "bird", "tree", "rope", "hill", "branch",
+        "happy bird", "safest way back", "caught in a tree",
+    }
+
+    topic_mentions_legacy = any(term in topic for term in legacy_terms)
+    return (not topic_mentions_legacy) and any(term in text for term in legacy_terms)
+
+
+def _topic_relevant(
+    narrations: List[str],
+    blueprint: Dict[str, Any],
+) -> bool:
+    """Make sure an accepted Qwen draft is actually about the current topic."""
+    topic = _clean(blueprint.get("topic", ""))
+    if not topic:
+        return True
+
+    text = _clean(" ".join(narrations)).lower()
+    words = _topic_words(topic)
+
+    # The known legacy story is always invalid unless the topic itself asks for it.
+    if _legacy_story_detected(narrations, blueprint):
+        return False
+
+    if not words:
+        return True
+
+    # For a topic such as "A Girl Builds a Tiny Weather Station", requiring
+    # at least two meaningful topic terms prevents generic adventures while
+    # still allowing natural narration that does not repeat the full title.
+    matches = sum(1 for word in set(words) if re.search(rf"\b{re.escape(word)}\b", text))
+    required = 1 if len(words) == 1 else min(3, len(words))
+
+    return matches >= required
+
+
+def _valid_narration(
+    narrations: List[str],
+    blueprint: Dict[str, Any],
+) -> bool:
+    if len(narrations) != len(blueprint["scenes"]):
+        return False
+
+    minimum, maximum = _duration_range(blueprint["length"])
+    total = _word_count(" ".join(narrations))
+
+    if not (minimum <= total <= maximum):
+        return False
+
+    per_scene_min = max(
+        10,
+        int(minimum / len(narrations) * 0.50),
+    )
+
+    per_scene_max = max(
+        55,
+        int(maximum / len(narrations) * 2.0),
+    )
+
+    for narration in narrations:
+        count = _word_count(narration)
+        if count < per_scene_min or count > per_scene_max:
+            return False
+        if not re.search(r"[.!?]$", _clean(narration)):
+            return False
+
+    # This is the critical fix: valid formatting/word count is not enough.
+    # The generated narration must also belong to the current topic.
+    if not _topic_relevant(narrations, blueprint):
+        print("[SCRIPT AGENT] Rejected narration because it does not match the current topic.")
+        return False
+
+    return True
+
+
+# ==========================================================
+# TOPIC-SPECIFIC FALLBACK
+# ==========================================================
+
+def _topic_phrase(
+    blueprint: Dict[str, Any],
+) -> str:
+    topic = _clean(blueprint.get("topic"))
+    return topic or "the current project"
+
+
+def _fallback_scene_text(
+    scene: Dict[str, Any],
+) -> str:
+    """Get the actual Story Planner event/action text, not just factual information."""
+    candidates = [
+        scene.get("narration"),
+        scene.get("event"),
+        scene.get("action"),
+        scene.get("story"),
+        scene.get("description"),
+        scene.get("purpose"),
+        scene.get("information"),
+        scene.get("claim"),
+    ]
+
+    for value in candidates:
+        text = _remove_noise(value)
+        if text:
+            return text
+
+    return ""
+
+
+def _fallback_story(
+    blueprint: Dict[str, Any],
+) -> List[str]:
+    """
+    Topic-driven fallback for Character Story mode.
+
+    Priority:
+        1. Use the actual Story Planner scene events.
+        2. Otherwise create a topic-specific six-scene story.
+
+    IMPORTANT:
+        Never use a hard-coded unrelated adventure.
+    """
+    topic = _topic_phrase(blueprint)
+
+    characters = blueprint.get("characters", [])
+    names = [
+        _clean(item.get("name"))
+        for item in characters
+        if isinstance(item, dict) and _clean(item.get("name"))
+    ]
+
+    if not names:
+        names = ["the main character"]
+
+    a = names[0]
+    b = names[1] if len(names) > 1 else a
+    c = names[2] if len(names) > 2 else b
+
+    scenes = blueprint.get("scenes", [])
+    planner_text: List[str] = []
+
+    if isinstance(scenes, list):
+        for scene in scenes:
+            if isinstance(scene, dict):
+                text = _fallback_scene_text(scene)
+                if text:
+                    planner_text.append(text)
+
+    # If the planner has meaningful scene material, preserve it. This is the
+    # safest fallback because it cannot silently switch to another story.
+    if len(planner_text) >= len(scenes) and len(planner_text) >= 1:
+        return planner_text[:len(scenes)]
+
+    # If some planner scenes are usable, combine them with topic-specific
+    # bridge narration rather than discarding the useful planner information.
+    if planner_text and len(scenes) == 6:
+        result = []
+        for i, scene in enumerate(scenes):
+            text = _fallback_scene_text(scene) if isinstance(scene, dict) else ""
+            if text:
+                result.append(text)
+            else:
+                result.append(
+                    f"{a} continues working on {topic}. {b} and {c} help with the next planned step."
+                )
+        return result
+
+    # Safe topic-specific fallback. It contains no kite/bird/tree rescue plot.
+    return [
+        (
+            f"{a} begins working on {topic}. "
+            f"{b} and {c} join in, helping turn the idea into a real project."
+        ),
+        (
+            f"The friends gather the materials needed for {topic}. "
+            f"{a} leads the project while {b} and {c} carefully prepare each part."
+        ),
+        (
+            f"While building {topic}, the friends notice a problem. "
+            f"They stop, examine what happened, and decide what needs to change."
+        ),
+        (
+            f"{a}, {b}, and {c} test {topic} again. "
+            f"They make a useful adjustment and watch closely to see what happens."
+        ),
+        (
+            f"The new approach begins to work. "
+            f"The friends observe the result of {topic} and become excited about what they discovered."
+        ),
+        (
+            f"By the end, {a}, {b}, and {c} are proud of {topic}. "
+            f"They learn that curiosity, patience, careful testing, and teamwork can turn a simple idea into something useful."
+        ),
+    ]
+
+
+# ==========================================================
+# FACTUAL FALLBACK
+# ==========================================================
+
+def _fallback_factual(
+    blueprint: Dict[str, Any],
+) -> List[str]:
+    scenes = blueprint["scenes"]
+    result: List[str] = []
+
+    for index, scene in enumerate(scenes, 1):
+        information = _scene_information(scene)
+        if information:
+            result.append(information)
+        else:
+            result.append(
+                f"{_topic_phrase(blueprint)} is explained through the specific detail planned for scene {index}."
+            )
+
+    return result
+
+
+# ==========================================================
+# FALLBACK WORD ADJUSTMENT
+# ==========================================================
+
+def _adjust_story_length(
+    blueprint: Dict[str, Any],
+    narrations: List[str],
+) -> List[str]:
+    minimum, maximum = _duration_range(blueprint["length"])
+
+    if not narrations:
+        return narrations
+
+    additions = [
+        "The friends carefully check the result before continuing.",
+        "Each step helps them understand the project better.",
+        "Working together makes the challenge easier to solve.",
+        "They keep testing until the idea makes sense.",
+        "The result gives them a useful lesson from the experience.",
+    ]
+
+    index = 0
+    while _word_count(" ".join(narrations)) < minimum:
+        target = min(
+            range(len(narrations)),
+            key=lambda i: _word_count(narrations[i]),
+        )
+        base = _clean(narrations[target]).rstrip(".!?")
+        narrations[target] = _clean(
+            f"{base}. {additions[index % len(additions)]}"
+        )
+        index += 1
+        if index > 30:
+            break
+
+    while _word_count(" ".join(narrations)) > maximum:
+        target = max(
+            range(len(narrations)),
+            key=lambda i: _word_count(narrations[i]),
+        )
+        sentences = _sentence_list(narrations[target])
+        if len(sentences) <= 1:
+            break
+        sentences.pop()
+        narrations[target] = _clean(" ".join(sentences))
+
+    return narrations
+
+
+# ==========================================================
+# FALLBACK BUILDER
+# ==========================================================
+
+def _build_fallback(
+    blueprint: Dict[str, Any],
+) -> str:
+    if blueprint["story_mode"]:
+        narrations = _fallback_story(blueprint)
+        narrations = _adjust_story_length(blueprint, narrations)
+    else:
+        narrations = _fallback_factual(blueprint)
+
+    expected = len(blueprint["scenes"])
+
+    if len(narrations) < expected:
+        while len(narrations) < expected:
+            narrations.append(
+                f"{_topic_phrase(blueprint)} continues through the next planned step."
+            )
+
+    narrations = narrations[:expected]
+
+    return _assemble_script(
+        blueprint,
+        narrations,
+        [""] * expected,
+    )
+
+
+# ==========================================================
+# CHARACTER ACTIONS
+# ==========================================================
+
+def _character_actions(
+    blueprint: Dict[str, Any],
+    index: int,
+) -> str:
+
+    characters = blueprint.get(
+        "characters",
+        [],
+    )
+
+    names = [
+        item["name"]
+        for item in characters
+        if item.get("name")
+    ]
+
+    if not names:
+        return "No character action required."
+
+    if index == 0:
+        return (
+            f"{names[0]} discovers or begins "
+            f"the topic-related situation while "
+            f"{', '.join(names[1:]) or 'the others'} react naturally."
+        )
+
+    if index == 1:
+        return (
+            f"{names[0]} investigates the problem. "
+            f"{', '.join(names[1:]) or 'The others'} "
+            f"help understand what went wrong."
+        )
+
+    if index == 2:
+        return (
+            f"{names[0]} proposes a plan while "
+            f"{', '.join(names[1:]) or 'the others'} "
+            f"help put the plan into action."
+        )
+
+    if index == 3:
+        return (
+            f"{', '.join(names)} work together, "
+            f"with each character contributing a visible action."
+        )
+
+    if index == 4:
+        return (
+            f"{', '.join(names)} see progress and "
+            f"react with relief, excitement, and determination."
+        )
+
+    return (
+        f"{', '.join(names)} share a warm final moment "
+        f"after completing the topic-related challenge."
+    )
+
+
+# ==========================================================
+# CHARACTER EXPRESSIONS
+# ==========================================================
+
+def _character_expression(
+    index: int,
+) -> str:
+
+    expressions = [
+        "curious and alert",
+        "surprised and thoughtful",
+        "worried but determined",
+        "focused and energetic",
+        "relieved and excited",
+        "happy and proud",
+    ]
+
+    return expressions[
+        min(
+            index,
+            len(expressions) - 1,
+        )
+    ]
+
+
+# ==========================================================
+# ASSEMBLE FINAL SCRIPT
+# ==========================================================
+
+def _assemble_script(
+    blueprint: Dict[str, Any],
+    narrations: List[str],
+    dialogues: List[str],
+) -> str:
+
+    output = [
+        "# Final Production Script"
+    ]
+
+    duration = _duration_each(
+        blueprint["length"]
+    )
+
+    character_bible = _character_bible(
+        blueprint
+    )
+
+    story_mode = blueprint[
+        "story_mode"
+    ]
+
+    for index, scene in enumerate(
+        blueprint["scenes"]
+    ):
+
+        narration = (
+            _clean(
+                narrations[index]
+            )
+            if index < len(
+                narrations
+            )
+            else ""
+        )
+
+        dialogue = (
+            _clean(
+                dialogues[index]
+            )
+            if index < len(
+                dialogues
+            )
+            else ""
+        )
+
+        visual = _scene_visual(
+            scene
+        )
+
+        if story_mode:
+
+            actions = _character_actions(
+                blueprint,
+                index,
+            )
+
+            expression = _character_expression(
+                index
+            )
+
+            image_prompt = (
+                f"Create a 16:9 child-friendly "
+                f"2D animated scene for the story "
+                f"'{blueprint['topic']}'. "
+                f"CHARACTER BIBLE: "
+                f"{character_bible}. "
+                f"SCENE ACTION: "
+                f"{actions}. "
+                f"SCENE NARRATION: "
+                f"{narration}. "
+                f"FACIAL EXPRESSION: "
+                f"{expression}. "
+                f"VISUAL SETTING: "
+                f"{visual}. "
+                f"Keep all named characters visually "
+                f"consistent across every scene. "
+                f"No text, watermark, logo, or unrelated characters."
+            )
+
+            video_prompt = (
+                f"Animate a 16:9 children's cartoon scene "
+                f"for '{blueprint['topic']}'. "
+                f"Use the exact character bible: "
+                f"{character_bible}. "
+                f"Animate this action: "
+                f"{actions}. "
+                f"Characters should show "
+                f"{expression} expressions. "
+                f"Keep clothing, colors, facial features, "
+                f"body proportions and character identities "
+                f"consistent with previous scenes. "
+                f"Use gentle natural movement. "
+                f"No text or logos."
+            )
+
+            character_actions = actions
+            emotion = expression
+
+        else:
+
+            image_prompt = (
+                f"Create a 16:9 visual explaining "
+                f"'{blueprint['topic']}'. "
+                f"Show: {visual}. "
+                f"Make the scene clear and visually relevant "
+                f"to the topic. "
+                f"No text, watermark, or logos."
+            )
+
+            video_prompt = (
+                f"Animate a 16:9 scene about "
+                f"'{blueprint['topic']}'. "
+                f"Show the described visual naturally: "
+                f"{visual}. "
+                f"Use restrained camera movement "
+                f"and no unrelated content."
+            )
+
+            character_actions = "None"
+            emotion = "Focused and informative"
+
+        output.extend(
+            [
+                "",
+                f"## Scene {index + 1}",
+
+                "### Scene Title",
+                (
+                    _clean(
+                        scene.get(
+                            "title"
+                        )
+                    )
+                    or
+                    f"Scene {index + 1}"
+                ),
+
+                "### Purpose",
+                (
+                    _clean(
+                        scene.get(
+                            "purpose"
+                        )
+                    )
+                    or
+                    "Story development"
+                ),
+
+                "### Estimated Duration",
+                duration,
+
+                "### Narration",
+                narration,
+
+                "### Voice Over Style",
+                (
+                    f"{blueprint['tone']} narrator, "
+                    f"clear delivery, natural pacing."
+                ),
+
+                "### Character",
+                (
+                    character_bible
+                    if story_mode
+                    else
+                    "None"
+                ),
+
+                "### Dialogue",
+                (
+                    dialogue
+                    if dialogue
+                    else
+                    "None"
+                ),
+
+                "### Character Actions",
+                character_actions,
+
+                "### Facial Expressions",
+                emotion,
+
+                "### Body Language",
+                (
+                    "Natural movement matching the scene "
+                    "and character emotions."
+                    if story_mode
+                    else
+                    "None"
+                ),
+
+                "### Environment Details",
+                visual,
+
+                "### Visual Description",
+                visual,
+
+                "### Camera Shot",
+                (
+                    "Wide or medium cinematic shot, "
+                    "with close-up emphasis when useful."
+                ),
+
+                "### Camera Movement",
+                (
+                    "Gentle push-in, tracking, "
+                    "or controlled movement matching the action."
+                ),
+
+                "### Lighting",
+                (
+                    "Warm, coherent lighting appropriate "
+                    "to the story and visual style."
+                ),
+
+                "### Color Palette",
+                (
+                    "Consistent colors matching the "
+                    "story world and visual style."
+                ),
+
+                "### Background Music",
+                (
+                    "Low-volume background music "
+                    "supporting the narration."
+                ),
+
+                "### Sound Effects",
+                (
+                    "Subtle effects supporting "
+                    "important scene actions."
+                ),
+
+                "### Image Prompt",
+                image_prompt,
+
+                "### Video Prompt",
+                video_prompt,
+
+                "### Negative Prompt",
+                (
+                    "blurry, low quality, distorted face, "
+                    "duplicate character, extra character, "
+                    "inconsistent character design, "
+                    "different clothing, watermark, text, logo"
+                ),
+
+                "### Transition",
+                (
+                    _clean(
+                        scene.get(
+                            "transition"
+                        )
+                    )
+                    or
+                    "Clean cut"
+                ),
+
+                "### Editing Notes",
+                (
+                    "Synchronize scene timing with "
+                    "narration, character actions, "
+                    "and visual movement."
+                ),
+
+                "### Emotion",
+                emotion,
+            ]
+        )
+
+    return "\n".join(
+        output
+    ).strip()
+
+
+# ==========================================================
+# FALLBACK WORD ADJUSTMENT
+# ==========================================================
+
+def _adjust_story_length(
+    blueprint: Dict[str, Any],
+    narrations: List[str],
+) -> List[str]:
+
+    minimum, maximum = _duration_range(
+        blueprint["length"]
+    )
+
+    total = _word_count(
+        " ".join(
+            narrations
+        )
+    )
+
+    # ------------------------------------------------------
+    # Add a little material if needed.
+    # ------------------------------------------------------
+
+    if total < minimum:
+
+        narrations[-1] = _clean(
+            narrations[-1]
+            + " Their teamwork helps turn the challenge into a useful lesson."
+        )
+
+    # ------------------------------------------------------
+    # Trim only if necessary.
+    # ------------------------------------------------------
+
+    while (
+        _word_count(
+            " ".join(
+                narrations
+            )
+        )
+        > maximum
+    ):
+
+        index = max(
+            range(
+                len(
+                    narrations
+                )
+            ),
+            key=lambda i:
+            _word_count(
+                narrations[i]
+            ),
+        )
+
+        sentences = _sentence_list(
+            narrations[index]
+        )
+
+        if len(sentences) <= 1:
+            break
+
+        sentences.pop()
+
+        narrations[index] = _clean(
+            " ".join(
+                sentences
+            )
+        )
+
+    return narrations
+
+
+# ==========================================================
+# MAIN PUBLIC FUNCTION
+# ==========================================================
+
+def generate_script(
+    story_plan: Any,
+    length: str,
+    tone: str,
+    audience: str,
+    content_style: str,
+) -> str:
+
+    blueprint = _compact_blueprint(
+        story_plan=story_plan,
+        length=length,
+        tone=tone,
+        audience=audience,
+        content_style=content_style,
+    )
+
+    if not blueprint[
+        "scenes"
+    ]:
+
+        raise ValueError(
+            "Story Planner blueprint contains "
+            "no usable scenes."
+        )
+
+    print("")
+    print(
+        "=============================================="
+    )
+    print(
+        "[SCRIPT AGENT] STARTING"
+    )
+    print(
+        "=============================================="
+    )
+
+    print(
+        f"[SCRIPT AGENT] Topic: "
+        f"{blueprint['topic']}"
+    )
+
+    print(
+        f"[SCRIPT AGENT] Mode: "
+        f"{'CHARACTER STORY' if blueprint['story_mode'] else 'FACTUAL'}"
+    )
+
+    print(
+        f"[SCRIPT AGENT] Characters: "
+        f"{len(blueprint['characters'])}"
+    )
+
+    print(
+        "[SCRIPT AGENT] Character names: "
+        + ", ".join(
+            x["name"]
+            for x in blueprint[
+                "characters"
+            ]
+        )
+    )
+
+    print(
+        f"[SCRIPT AGENT] Scenes: "
+        f"{len(blueprint['scenes'])}"
+    )
+
+    print(
+        f"[SCRIPT AGENT] Target: "
+        f"{_duration_range(blueprint['length'])} words"
+    )
+
+    print(
+        "=============================================="
+    )
+
+    # ------------------------------------------------------
+    # DIAGNOSTIC
+    # ------------------------------------------------------
+
+    if blueprint[
+        "story_mode"
+    ]:
+
+        print(
+            "[SCRIPT AGENT] CHARACTER STORY TOPIC:"
+        )
+
+        print(
+            blueprint["topic"]
+        )
+
+        print(
+            "[SCRIPT AGENT] CHARACTER BIBLE:"
+        )
+
+        print(
+            _character_bible(
+                blueprint
+            )
+        )
+
+    # ------------------------------------------------------
+    # Ask Qwen
+    # ------------------------------------------------------
 
     try:
 
-        response = generate(prompt)
-
-        if response is None:
-
-            return (
-                "# Script Generation Error\n\n"
-                "The Script Generator could not generate "
-                "the requested script."
-            )
-
-        response = response.strip()
-
-        if not response:
-
-            return (
-                "# Script Generation Error\n\n"
-                "Local AI model returned an empty script."
-            )
-                # ==========================================================
-        # NARRATION WORD COUNT VALIDATION
-        # ==========================================================
-
-        narration_words = _count_narration_words(
-            response
+        prompt = _build_prompt(
+            blueprint
         )
 
-        target_range = duration_info["words"]
-
-        # Extract numeric range from values such as "130–150"
-        numbers = re.findall(
-            r"\d+",
-            target_range
+        raw = _call_ollama(
+            prompt
         )
 
-        minimum_words = int(numbers[0])
-        maximum_words = int(numbers[-1])
-
-                # ==========================================================
-        # AUTOMATIC NARRATION LENGTH CORRECTION
-        # ==========================================================
-
-        narration_words = _count_narration_words(
-            response
+        narrations, dialogues = _parse_output(
+            raw,
+            len(
+                blueprint[
+                    "scenes"
+                ]
+            ),
         )
 
-        # ----------------------------------------------------------
-        # ATTEMPT 1
-        # ----------------------------------------------------------
+        if _valid_narration(
+            narrations,
+            blueprint,
+        ):
 
-        if narration_words < minimum_words:
-
-            words_needed = minimum_words - narration_words
-
-            correction_prompt = f"""
-The generated YouTube script is too short.
-
-Current spoken narration:
-{narration_words} words.
-
-Required spoken narration:
-{minimum_words}–{maximum_words} words.
-
-You need to ADD approximately {words_needed + 10}
-to {words_needed + 25} spoken words.
-
-IMPORTANT:
-
-Do NOT rewrite the entire script.
-
-Do NOT change the scene order.
-
-Do NOT change scene titles.
-
-Do NOT change scene durations.
-
-Do NOT change visual descriptions.
-
-Do NOT change camera directions.
-
-Do NOT change image prompts.
-
-Do NOT change video prompts.
-
-Do NOT change music.
-
-Do NOT change sound effects.
-
-Do NOT change editing instructions.
-
-Do NOT change facts.
-
-Do NOT change statistics.
-
-Do NOT change dates.
-
-Do NOT change technical names.
-
-Do NOT change the ending.
-
-Do NOT invent information.
-
-ONLY expand the existing Narration sections.
-
-Add useful context that already exists in the
-Production Blueprint.
-
-The final TOTAL spoken narration MUST be
-between {minimum_words} and {maximum_words} words.
-
-Aim for approximately 140 spoken words.
-
-Return the complete production script.
-
-SCRIPT:
-
-{response}
-"""
-
-            corrected_response = generate(
-                correction_prompt
+            print(
+                "[SCRIPT AGENT] "
+                "Qwen output accepted."
             )
 
-            if corrected_response:
-
-                corrected_response = (
-                    corrected_response.strip()
-                )
-
-                corrected_words = (
-                    _count_narration_words(
-                        corrected_response
-                    )
-                )
-
-                if (
-                    minimum_words
-                    <= corrected_words
-                    <= maximum_words
-                ):
-
-                    response = corrected_response
-                    narration_words = corrected_words
-
-        # ----------------------------------------------------------
-        # ATTEMPT 2
-        # ----------------------------------------------------------
-
-        if narration_words < minimum_words:
-
-            words_needed = minimum_words - narration_words
-
-            correction_prompt_2 = f"""
-FINAL LENGTH CORRECTION.
-
-The script narration currently contains:
-{narration_words} words.
-
-It MUST contain:
-{minimum_words}–{maximum_words} words.
-
-Add approximately {words_needed + 5}–{words_needed + 15}
-spoken words.
-
-TARGET:
-Approximately 140 total spoken words.
-
-ONLY modify the Narration sections.
-
-Keep every other part of the script EXACTLY the same.
-
-Preserve:
-
-• Every fact
-• Every statistic
-• Every date
-• Every technical name
-• Every scene
-• Every visual
-• Every camera direction
-• Every audio instruction
-• Every transition
-• Every editing instruction
-• The ending
-• The CTA
-
-Do NOT invent information.
-
-Use additional factual context already present
-in the Production Blueprint.
-
-Return the COMPLETE production script.
-
-SCRIPT:
-
-{response}
-"""
-
-            corrected_response_2 = generate(
-                correction_prompt_2
+            print(
+                "[SCRIPT AGENT] "
+                f"Spoken words: "
+                f"{_word_count(' '.join(narrations))}"
             )
 
-            if corrected_response_2:
-
-                corrected_response_2 = (
-                    corrected_response_2.strip()
-                )
-
-                corrected_words_2 = (
-                    _count_narration_words(
-                        corrected_response_2
-                    )
-                )
-
-                if (
-                    minimum_words
-                    <= corrected_words_2
-                    <= maximum_words
-                ):
-
-                    response = corrected_response_2
-                    narration_words = corrected_words_2
-
-        # ----------------------------------------------------------
-        # ATTEMPT 3 — FINAL EXPANSION
-        # ----------------------------------------------------------
-
-        if narration_words < minimum_words:
-
-            words_needed = minimum_words - narration_words
-
-            correction_prompt_3 = f"""
-FINAL REQUIRED CORRECTION.
-
-Current narration:
-{narration_words} words.
-
-Minimum required:
-{minimum_words} words.
-
-Maximum allowed:
-{maximum_words} words.
-
-Add at least {words_needed + 5} useful spoken words.
-
-Aim for 140 total words.
-
-IMPORTANT:
-
-Only modify Narration.
-
-Do not modify anything else.
-
-Do not remove facts.
-
-Do not invent facts.
-
-Do not invent statistics.
-
-Do not invent dates.
-
-Do not invent quotes.
-
-Do not change technical names.
-
-Do not change scene structure.
-
-Do not change visuals.
-
-Do not change camera directions.
-
-Do not change audio.
-
-Do not change editing.
-
-Do not change the ending.
-
-Use only information already contained
-in the Production Blueprint.
-
-Return the complete production script.
-
-SCRIPT:
-
-{response}
-"""
-
-            corrected_response_3 = generate(
-                correction_prompt_3
+            return _assemble_script(
+                blueprint,
+                narrations,
+                dialogues,
             )
 
-            if corrected_response_3:
-
-                corrected_response_3 = (
-                    corrected_response_3.strip()
-                )
-
-                corrected_words_3 = (
-                    _count_narration_words(
-                        corrected_response_3
-                    )
-                )
-
-                if (
-                    minimum_words
-                    <= corrected_words_3
-                    <= maximum_words
-                ):
-
-                    response = corrected_response_3
-                    narration_words = corrected_words_3
-
-                # ==========================================================
-        # FINAL WORD COUNT CHECK
-        # ==========================================================
-
-        final_narration_words = _count_narration_words(
-            response
+        print(
+            "[SCRIPT AGENT] Qwen output failed "
+            "validation."
         )
 
-        # ==========================================================
-        # HARD VALIDATION
-        # ==========================================================
+        print(
+            "[SCRIPT AGENT] Using "
+            "TOPIC-DRIVEN fallback."
+        )
 
-        if final_narration_words < minimum_words:
+    except requests.exceptions.Timeout:
 
-            return (
-                f"# Script Generation Error\n\n"
-                f"The generated narration is too short.\n\n"
-                f"Required: {minimum_words}–{maximum_words} words.\n"
-                f"Generated: {final_narration_words} words.\n\n"
-                f"Please regenerate the script."
-            )
+        print(
+            "[SCRIPT AGENT] Ollama timeout."
+        )
 
-        if final_narration_words > maximum_words:
+        print(
+            "[SCRIPT AGENT] Using "
+            "TOPIC-DRIVEN fallback."
+        )
 
-            return (
-                f"# Script Generation Error\n\n"
-                f"The generated narration is too long.\n\n"
-                f"Required: {minimum_words}–{maximum_words} words.\n"
-                f"Generated: {final_narration_words} words.\n\n"
-                f"Please regenerate the script."
-            )
+    except requests.exceptions.RequestException as exc:
 
-        # ==========================================================
-        # RETURN SCRIPT
-        # ==========================================================
+        print(
+            f"[SCRIPT AGENT] Ollama request failed: {exc}"
+        )
 
-        return response
+        print(
+            "[SCRIPT AGENT] Using "
+            "TOPIC-DRIVEN fallback."
+        )
 
-    except Exception as e:
+    except Exception as exc:
 
-        return f"""
-# Script Generation Error
+        print(
+            f"[SCRIPT AGENT] Error: {exc}"
+        )
 
-An error occurred while generating the script.
+        print(
+            "[SCRIPT AGENT] Using "
+            "TOPIC-DRIVEN fallback."
+        )
 
-## Error Details
+    # ------------------------------------------------------
+    # FALLBACK
+    # ------------------------------------------------------
 
-{str(e)}
+    if blueprint[
+        "story_mode"
+    ]:
 
-Please try again.
-"""
+        narrations = _fallback_story(
+            blueprint
+        )
+
+        narrations = _adjust_story_length(
+            blueprint,
+            narrations,
+        )
+
+    else:
+
+        narrations = _fallback_factual(
+            blueprint
+        )
+
+    dialogues = [
+        ""
+        for _ in blueprint[
+            "scenes"
+        ]
+    ]
+
+    result = _assemble_script(
+        blueprint,
+        narrations,
+        dialogues,
+    )
+
+    print(
+        "[SCRIPT AGENT] Fallback generated."
+    )
+
+    print(
+        f"[SCRIPT AGENT] Fallback spoken words: "
+        f"{_word_count(' '.join(narrations))}"
+    )
+
+    return result
+
+
+# ==========================================================
+# PUBLIC API
+# ==========================================================
+
+__all__ = [
+    "generate_script"
+]

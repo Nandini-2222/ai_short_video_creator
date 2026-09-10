@@ -7,3 +7,5 @@ plotly
 Pillow
 streamlit-option-menu
 streamlit-extras
+pyttsx3
+moviepy

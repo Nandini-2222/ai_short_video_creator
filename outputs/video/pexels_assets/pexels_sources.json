@@ -1,0 +1,77 @@
+{
+  "topic": "The Brave Little Dinosaur",
+  "scene_count": 6,
+  "assets": [
+    "outputs\\video\\pexels_assets\\scene_1.jpg",
+    "outputs\\video\\pexels_assets\\scene_2.jpg",
+    "outputs\\video\\pexels_assets\\scene_3.jpg",
+    "outputs\\video\\pexels_assets\\scene_4.jpg",
+    "outputs\\video\\pexels_assets\\scene_5.jpg",
+    "outputs\\video\\pexels_assets\\scene_6.jpg"
+  ],
+  "sources": [
+    {
+      "scene": 1,
+      "query": "hook animate children's cartoon",
+      "query_source": "fallback",
+      "title": "Cute cartoon character relaxing on a sunny day outdoors.",
+      "image_url": "https://images.pexels.com/photos/31593307/pexels-photo-31593307.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+      "source_url": "https://www.pexels.com/photo/adorable-cartoon-figure-relaxing-outdoors-31593307/",
+      "photographer": "🇻🇳🇻🇳Nguyễn Tiến Thịnh 🇻🇳🇻🇳",
+      "photographer_url": "https://www.pexels.com/@nguy-n-ti-n-th-nh-2150376175"
+    },
+    {
+      "scene": 2,
+      "query": "brave little dinosaur Milo and Luna react nearby",
+      "query_source": "local_qwen",
+      "title": "Miniature dinosaur toys in an orange setting showcasing prehistoric creatures.",
+      "image_url": "https://images.pexels.com/photos/8014537/pexels-photo-8014537.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+      "source_url": "https://www.pexels.com/photo/grey-and-orange-toy-dinosaurs-8014537/",
+      "photographer": "Cup of Couple",
+      "photographer_url": "https://www.pexels.com/@cup-of-couple"
+    },
+    {
+      "scene": 3,
+      "query": "brave little dinosaur Toby moves closer to investigate",
+      "query_source": "local_qwen",
+      "title": "Dinosaur sculpture among vibrant autumn foliage under a clear blue sky.",
+      "image_url": "https://images.pexels.com/photos/38261558/pexels-photo-38261558.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+      "source_url": "https://www.pexels.com/photo/dinosaur-sculpture-in-lush-autumn-landscape-38261558/",
+      "photographer": "Jean-Paul Wettstein",
+      "photographer_url": "https://www.pexels.com/@jean-paul-wettstein-677916508"
+    },
+    {
+      "scene": 4,
+      "query": "brave little dinosaur Toby proposes a plan",
+      "query_source": "local_qwen",
+      "title": "Close-up of colorful dinosaur figurine toys engaged in a playful battle.",
+      "image_url": "https://images.pexels.com/photos/8014481/pexels-photo-8014481.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+      "source_url": "https://www.pexels.com/photo/figurines-of-dinosaurs-8014481/",
+      "photographer": "Cup of Couple",
+      "photographer_url": "https://www.pexels.com/@cup-of-couple"
+    },
+    {
+      "scene": 5,
+      "query": "brave little dinosaur Toby, Milo, Luna work together",
+      "query_source": "local_qwen",
+      "title": "A mother and son enjoy quality bonding time playing with dinosaur toys indoors.",
+      "image_url": "https://images.pexels.com/photos/9478064/pexels-photo-9478064.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+      "source_url": "https://www.pexels.com/photo/mother-and-son-playing-a-toy-dinosaur-together-9478064/",
+      "photographer": "Ron Lach",
+      "photographer_url": "https://www.pexels.com/@ron-lach"
+    },
+    {
+      "scene": 6,
+      "query": "brave little dinosaur Toby, Milo, Luna see problem improving",
+      "query_source": "local_qwen",
+      "title": "Two detailed dinosaur toy models, including a Triceratops, on a white surface.",
+      "image_url": "https://images.pexels.com/photos/8014582/pexels-photo-8014582.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+      "source_url": "https://www.pexels.com/photo/triceratops-dinosaur-toys-on-a-white-surface-8014582/",
+      "photographer": "Cup of Couple",
+      "photographer_url": "https://www.pexels.com/@cup-of-couple"
+    }
+  ],
+  "download_warnings": [],
+  "provider": "Pexels",
+  "query_model": "Ollama qwen2.5:3b"
+}

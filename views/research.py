@@ -257,8 +257,28 @@ def show_research():
 
     st.markdown("---")
 
-    st.caption(
-        "Research generated from live web sources. "
-        "Always verify important claims against the "
-        "original sources before publishing."
+    # ----------------------------------------------------------
+    # RESEARCH STATUS
+    # ----------------------------------------------------------
+    # The Research Agent can fall back to the local model when
+    # Tavily is unavailable. Show the correct status instead of
+    # always claiming that live web sources were used.
+    fallback_marker = (
+        "Live web research is temporarily unavailable because "
+        "the Tavily plan usage limit was reached."
     )
+
+    if fallback_marker in report:
+        st.caption(
+            "Live web research is temporarily unavailable because "
+            "the Tavily plan usage limit was reached. "
+            "This brief was generated using the local model. "
+            "Always verify important claims against original "
+            "sources before publishing."
+        )
+    else:
+        st.caption(
+            "Research generated from live web sources. "
+            "Always verify important claims against the "
+            "original sources before publishing."
+        )

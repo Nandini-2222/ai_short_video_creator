@@ -1,0 +1,4784 @@
+"""
+Video Agent
+===========
+
+Creates a 9:16 YouTube Short from exactly six scene-specific
+Pexels video assets and the real Voice Agent narration timeline.
+
+Pipeline:
+
+    Story Planner
+        |
+        v
+    Six scene directions
+        |
+        v
+    Scene-specific Pexels searches
+        |
+        v
+    Six separate MP4 scene files
+        |
+        v
+    FFmpeg portrait normalization
+        |
+        v
+    Six-scene concatenation
+        |
+        v
+    Real narration audio
+        |
+        v
+    final_video.mp4
+
+IMPORTANT:
+- This version does NOT use Replicate.
+- This version does NOT use Wan.
+- Pexels is used only for moving footage.
+- AI Horde is used for Character Story illustrations.
+- Exactly six scene files are created.
+- Generic unrelated fallback searches are intentionally disabled.
+- Character Story scenes are generated independently so each scene follows its own story event.
+- Character Story still images receive stronger scene-specific camera motion in FFmpeg.
+- AI Horde requests use the same requests/User-Agent approach as the verified test script.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import time
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.request import Request, urlopen
+from urllib.parse import quote
+
+import requests
+
+try:
+    from google import genai
+    from google.genai import types
+except ImportError:
+    genai = None
+    types = None
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+
+# ============================================================
+# SETTINGS
+# ============================================================
+
+DEFAULT_OUTPUT_DIR = Path("outputs/video")
+
+DEFAULT_WIDTH = 1080
+DEFAULT_HEIGHT = 1920
+DEFAULT_FPS = 30
+
+SCENE_COUNT = 6
+
+AI_HORDE_URL = "https://aihorde.net/api/v2"
+AI_HORDE_ANONYMOUS_KEY = "0000000000"
+AI_HORDE_MODEL = "AlbedoBase XL (SDXL)"
+AI_HORDE_WIDTH = 512
+AI_HORDE_HEIGHT = 896
+AI_HORDE_STEPS = 24
+AI_HORDE_CFG = 6.5
+AI_HORDE_DENOISING = 0.58
+# OFF by default: img2img can make every scene resemble the previous scene.
+AI_HORDE_USE_REFERENCE = os.getenv("AI_HORDE_USE_REFERENCE", "false").lower() in {"1", "true", "yes", "on"}
+AI_HORDE_TIMEOUT = 600
+CHARACTER_IMAGE_WIDTH = 512
+CHARACTER_IMAGE_HEIGHT = 896
+
+PEXELS_ASSET_DIR = DEFAULT_OUTPUT_DIR / "pexels_assets"
+GENERATED_SCENE_DIR = DEFAULT_OUTPUT_DIR / "generated_scenes"
+
+DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+PEXELS_ASSET_DIR.mkdir(parents=True, exist_ok=True)
+GENERATED_SCENE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ============================================================
+# BASIC HELPERS
+# ============================================================
+
+def _clean(value: Any) -> str:
+    if value is None:
+        return ""
+
+    return " ".join(str(value).split()).strip()
+
+
+def _dict_get(item: Any, *keys: str) -> Any:
+    if not isinstance(item, dict):
+        return None
+
+    lowered = {
+        str(k).lower(): v
+        for k, v in item.items()
+    }
+
+    for key in keys:
+        value = lowered.get(key.lower())
+
+        if value not in (None, ""):
+            return value
+
+    return None
+
+
+def _env_value(name: str, default: str = "") -> str:
+    """
+    Read an environment variable.
+
+    Also checks .env because this project already uses dotenv-style
+    configuration.
+    """
+
+    value = os.getenv(name)
+
+    if value:
+        return value.strip().strip('"').strip("'")
+
+    candidates = [
+        Path(".env"),
+        Path(__file__).resolve().parent.parent / ".env",
+    ]
+
+    for env_path in candidates:
+
+        if not env_path.exists():
+            continue
+
+        try:
+            for raw_line in env_path.read_text(
+                encoding="utf-8",
+                errors="ignore",
+            ).splitlines():
+
+                line = raw_line.strip()
+
+                if (
+                    not line
+                    or line.startswith("#")
+                    or "=" not in line
+                ):
+                    continue
+
+                key, val = line.split("=", 1)
+
+                if key.strip() == name:
+                    return (
+                        val.strip()
+                        .strip('"')
+                        .strip("'")
+                    )
+
+        except Exception:
+            pass
+
+    return default
+
+
+# ============================================================
+# FFMPEG
+# ============================================================
+
+def _find_ffmpeg() -> str:
+    """
+    Find FFmpeg.
+
+    Supports:
+    - normal PATH installation
+    - the Gyan.FFmpeg WinGet installation
+    """
+
+    ffmpeg = shutil.which("ffmpeg")
+
+    if ffmpeg:
+        return ffmpeg
+
+    local_appdata = Path(
+        os.environ.get(
+            "LOCALAPPDATA",
+            "",
+        )
+    )
+
+    winget_root = (
+        local_appdata
+        / "Microsoft"
+        / "WinGet"
+        / "Packages"
+    )
+
+    if winget_root.exists():
+
+        matches = sorted(
+            winget_root.glob(
+                "Gyan.FFmpeg*/ffmpeg-*/bin/ffmpeg.exe"
+            )
+        )
+
+        if matches:
+            return str(matches[0])
+
+    raise RuntimeError(
+        "FFmpeg was not found.\n\n"
+        "Run:\n"
+        "ffmpeg -version\n\n"
+        "in PowerShell."
+    )
+
+
+def _find_ffprobe() -> Optional[str]:
+
+    ffprobe = shutil.which("ffprobe")
+
+    if ffprobe:
+        return ffprobe
+
+    try:
+        ffmpeg = Path(_find_ffmpeg())
+
+        candidate = (
+            ffmpeg.parent
+            / "ffprobe.exe"
+        )
+
+        if candidate.exists():
+            return str(candidate)
+
+    except Exception:
+        pass
+
+    return None
+
+
+def _run_command(
+    command: Sequence[str],
+    *,
+    timeout: Optional[int] = None,
+) -> subprocess.CompletedProcess:
+
+    command = [str(x) for x in command]
+
+    try:
+
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+
+    except FileNotFoundError as exc:
+
+        raise RuntimeError(
+            f"Executable not found: {command[0]}"
+        ) from exc
+
+    except subprocess.TimeoutExpired as exc:
+
+        raise RuntimeError(
+            "Command timed out:\n"
+            + " ".join(command)
+        ) from exc
+
+    if result.returncode != 0:
+
+        stderr = (
+            result.stderr[-8000:]
+            if result.stderr
+            else "Unknown FFmpeg error."
+        )
+
+        raise RuntimeError(
+            "Command failed with exit code "
+            f"{result.returncode}:\n\n"
+            f"{' '.join(command)}\n\n"
+            f"{stderr}"
+        )
+
+    return result
+
+
+# ============================================================
+# STORY PLAN
+# ============================================================
+
+def _get_scenes(
+    story_plan: Any,
+) -> List[Dict[str, Any]]:
+
+    if not isinstance(
+        story_plan,
+        dict,
+    ):
+        return []
+
+    scenes = story_plan.get("scenes")
+
+    if not isinstance(
+        scenes,
+        (list, tuple),
+    ):
+        return []
+
+    result = []
+
+    for scene in scenes:
+
+        if isinstance(
+            scene,
+            dict,
+        ):
+            result.append(scene)
+
+    return result
+
+
+def _get_topic(
+    story_plan: Any,
+) -> str:
+
+    if not isinstance(
+        story_plan,
+        dict,
+    ):
+        return ""
+
+    return _clean(
+        story_plan.get("topic")
+        or story_plan.get("title")
+        or story_plan.get("story_theme")
+        or story_plan.get("theme")
+    )
+
+
+def get_scene_prompts(
+    story_plan: Any,
+) -> List[str]:
+
+    scenes = _get_scenes(
+        story_plan
+    )
+
+    prompts = []
+
+    for scene in scenes[:SCENE_COUNT]:
+
+        value = _dict_get(
+            scene,
+            "video_prompt",
+            "visual_prompt",
+            "visual_direction",
+            "scene_direction",
+            "visual",
+            "description",
+            "scene_description",
+            "action",
+            "purpose",
+            "prompt",
+        )
+
+        prompts.append(
+            _clean(value)
+        )
+
+    while len(prompts) < SCENE_COUNT:
+        prompts.append("")
+
+    return prompts[:SCENE_COUNT]
+
+
+def _get_scene_title(
+    scene: Dict[str, Any],
+) -> str:
+
+    return _clean(
+        _dict_get(
+            scene,
+            "scene_title",
+            "title",
+            "name",
+            "beat",
+            "story_beat",
+            "purpose",
+        )
+    )
+
+
+def _get_scene_narration(
+    scene: Dict[str, Any],
+) -> str:
+
+    return _clean(
+        _dict_get(
+            scene,
+            "narration",
+            "voiceover",
+            "voice_over",
+            "spoken_text",
+            "script",
+            "dialogue",
+        )
+    )
+
+
+def _strip_metadata(
+    text: str,
+) -> str:
+
+    if not text:
+        return ""
+
+    text = re.sub(
+        r"Visual Description\s*:",
+        "",
+        text,
+        flags=re.I,
+    )
+
+    text = re.sub(
+        r"Camera Shot\s*:",
+        "",
+        text,
+        flags=re.I,
+    )
+
+    text = re.sub(
+        r"Camera Movement\s*:",
+        "",
+        text,
+        flags=re.I,
+    )
+
+    text = re.sub(
+        r"Lighting\s*:",
+        "",
+        text,
+        flags=re.I,
+    )
+
+    return _clean(text)
+
+
+# ============================================================
+# CHARACTER STORY COMPATIBILITY
+# ============================================================
+
+def _find_character_bible(value: Any) -> Any:
+    """Find a Character Bible anywhere in the Story Planner object."""
+
+    if isinstance(value, dict):
+        for key, item in value.items():
+            normalized = str(key).strip().lower().replace("-", "_").replace(" ", "_")
+            if normalized in {
+                "character_bible",
+                "characterbible",
+                "characters",
+                "character_profiles",
+            } and item not in (None, "", [], {}):
+                return item
+
+        for item in value.values():
+            found = _find_character_bible(item)
+            if found not in (None, "", [], {}):
+                return found
+
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found = _find_character_bible(item)
+            if found not in (None, "", [], {}):
+                return found
+
+    return None
+
+
+def _character_bible_text(story_plan: Any) -> str:
+    """Convert the Character Bible to compact, readable prompt text."""
+
+    bible = _find_character_bible(story_plan)
+
+    if bible is None:
+        return ""
+
+    if isinstance(bible, str):
+        return _clean(bible)
+
+    if isinstance(bible, dict):
+        lines: List[str] = []
+        for name, details in bible.items():
+            if isinstance(details, dict):
+                lines.append(f"{name}:")
+                for key, item in details.items():
+                    lines.append(f"- {key}: {_clean(item)}")
+            else:
+                lines.append(f"{name}: {_clean(details)}")
+        return "\n".join(lines)
+
+    if isinstance(bible, (list, tuple)):
+        lines = []
+        for item in bible:
+            if isinstance(item, dict):
+                name = _dict_get(item, "name", "character", "id")
+                details = []
+                for key, value in item.items():
+                    if str(key).lower() in {"name", "character", "id"}:
+                        continue
+                    details.append(f"{key}: {_clean(value)}")
+                if name:
+                    lines.append(f"{name}: " + "; ".join(details))
+                else:
+                    lines.append("; ".join(details))
+            else:
+                lines.append(_clean(item))
+        return "\n".join(x for x in lines if x)
+
+    return _clean(bible)
+
+
+def is_character_story(
+    story_plan: Any,
+) -> bool:
+    """Return True for fictional/cartoon stories with a Character Bible."""
+
+    if not isinstance(story_plan, dict):
+        return False
+
+    mode = _clean(
+        _dict_get(
+            story_plan,
+            "mode",
+            "story_mode",
+            "content_mode",
+            "content_type",
+            "type",
+        )
+    ).lower().replace("-", "_").replace(" ", "_")
+
+    if mode in {
+        "character",
+        "character_story",
+        "cartoon",
+        "fiction",
+        "fictional",
+        "story",
+        "children",
+        "children_story",
+    }:
+        return True
+
+    if _character_bible_text(story_plan):
+        return True
+
+    text = json.dumps(
+        story_plan,
+        ensure_ascii=False,
+    ).lower()
+
+    return any(
+        marker in text
+        for marker in (
+            "character bible",
+            "character_bible",
+            "small green dinosaur",
+            "main character",
+            "best friend",
+        )
+    )
+
+
+# ============================================================
+# SCENE SEARCH QUERY
+# ============================================================
+
+def _remove_instruction_words(
+    text: str,
+) -> str:
+
+    text = _strip_metadata(
+        text
+    )
+
+    remove_words = [
+        "short cinematic video",
+        "cinematic visuals",
+        "realistic natural motion",
+        "wide cinematic",
+        "close up framing",
+        "wide cinematic framing",
+        "no invented events",
+        "no logos",
+        "no unrelated objects",
+        "no on-screen text",
+        "animate this specific idea",
+        "use realistic natural motion",
+    ]
+
+    lowered = text
+
+    for phrase in remove_words:
+
+        lowered = re.sub(
+            re.escape(phrase),
+            " ",
+            lowered,
+            flags=re.I,
+        )
+
+    return _clean(
+        lowered
+    )
+
+
+def _meaningful_tokens(text: str, limit: int = 8) -> List[str]:
+    """Return useful search words from a scene description.
+
+    Pexels search performs better when we send a short, concrete
+    description instead of a long Story Planner paragraph.
+    """
+
+    stopwords = {
+        "the", "a", "an", "and", "or", "of", "to", "in", "on",
+        "with", "for", "from", "into", "over", "under", "about",
+        "this", "that", "these", "those", "is", "are", "was", "were",
+        "be", "being", "been", "can", "could", "should", "would",
+        "show", "shows", "showing", "scene", "video", "footage",
+        "cinematic", "cinematically", "realistic", "realistically",
+        "visual", "visuals", "camera", "shot", "movement", "moving",
+        "close", "up", "wide", "framing", "natural", "motion",
+        "documentary", "style", "lighting", "light", "dark",
+        "professional", "dramatic", "beautiful", "image", "images",
+        "look", "looks", "appears", "appearing", "there", "their",
+        "while", "during", "through", "toward", "towards", "near",
+        "very", "more", "than", "then", "also", "only", "just",
+    }
+
+    words = re.findall(r"[a-zA-Z][a-zA-Z-]{2,}", text.lower())
+
+    result: List[str] = []
+    seen = set()
+
+    for word in words:
+        word = word.strip("-")
+        if not word or word in stopwords or word in seen:
+            continue
+        seen.add(word)
+        result.append(word)
+        if len(result) >= limit:
+            break
+
+    return result
+
+
+def _search_query_for_scene(
+    story_plan: Any,
+    scene_index: int,
+) -> str:
+    """Build the primary, scene-specific Pexels query."""
+
+    scenes = _get_scenes(story_plan)
+    topic = _get_topic(story_plan)
+
+    if scene_index < 0 or scene_index >= len(scenes):
+        return " ".join(_meaningful_tokens(topic, 6))[:180]
+
+    scene = scenes[scene_index]
+    title = _get_scene_title(scene)
+    direction = _remove_instruction_words(
+        _dict_get(
+            scene,
+            "video_prompt", "visual_prompt", "visual_direction",
+            "scene_direction", "visual", "description",
+            "scene_description", "action", "purpose", "prompt",
+        ) or ""
+    )
+    narration = _remove_instruction_words(_get_scene_narration(scene))
+
+    # Scene-first is intentional. The old implementation put the whole
+    # topic first, which made Pexels over-weight the broad subject and
+    # return the same generic footage for several scenes.
+    scene_text = " ".join(x for x in (title, direction, narration) if x)
+    scene_words = _meaningful_tokens(scene_text, 8)
+    topic_words = _meaningful_tokens(topic, 3)
+
+    parts = scene_words[:6]
+
+    # Add one or two topic anchors only when they are not already present.
+    for word in topic_words:
+        if word not in parts:
+            parts.append(word)
+        if len(parts) >= 8:
+            break
+
+    if not parts:
+        parts = topic_words or ["nature"]
+
+    return _clean(" ".join(parts))[:180]
+
+
+def _scene_search_queries(
+    story_plan: Any,
+    scene_index: int,
+) -> List[str]:
+    """Create several focused queries for one scene, in priority order.
+
+    These are still scene-specific; there is deliberately no generic
+    fallback such as 'nature', 'science' or 'cinematic'.
+    """
+
+    scenes = _get_scenes(story_plan)
+    topic = _get_topic(story_plan)
+
+    if scene_index < 0 or scene_index >= len(scenes):
+        return [_search_query_for_scene(story_plan, scene_index)]
+
+    scene = scenes[scene_index]
+    title = _get_scene_title(scene)
+    direction = _remove_instruction_words(
+        _dict_get(
+            scene,
+            "video_prompt", "visual_prompt", "visual_direction",
+            "scene_direction", "visual", "description",
+            "scene_description", "action", "purpose", "prompt",
+        ) or ""
+    )
+    narration = _remove_instruction_words(_get_scene_narration(scene))
+
+    scene_text = " ".join(x for x in (title, direction, narration) if x)
+    scene_words = _meaningful_tokens(scene_text, 10)
+    topic_words = _meaningful_tokens(topic, 4)
+
+    queries: List[str] = []
+
+    def add(value: str) -> None:
+        value = _clean(value)
+        if not value:
+            return
+        value = re.sub(r"[^a-zA-Z0-9\s'-]", " ", value)
+        words = []
+        seen_words = set()
+        for word in value.split():
+            key = word.lower()
+            if key in seen_words:
+                continue
+            seen_words.add(key)
+            words.append(word)
+        value = _clean(" ".join(words))[:180]
+        if value and value.lower() not in {q.lower() for q in queries}:
+            queries.append(value)
+
+    # 1. Exact scene title + strongest scene concepts.
+    title_words = _meaningful_tokens(title, 4)
+    add(" ".join(title_words + scene_words[:4]))
+
+    # 2. Strongest visual concepts only.
+    add(" ".join(scene_words[:6]))
+
+    # 3. Scene concepts + a topic anchor.
+    add(" ".join(scene_words[:5] + topic_words[:2]))
+
+    # 4. Topic + title, but only as a lower-priority query.
+    add(" ".join(topic_words[:3] + title_words[:4]))
+
+    # 5. Topic + strongest scene concept, still scene-specific.
+    add(" ".join(topic_words[:3] + scene_words[:3]))
+
+    return queries[:5]
+
+
+# ============================================================
+# PEXELS API
+# ============================================================
+
+def _pexels_search(
+    query: str,
+    per_page: int = 15,
+    orientation: str = "portrait",
+) -> List[Dict[str, Any]]:
+
+    api_key = _env_value(
+        "PEXELS_API_KEY"
+    )
+
+    if not api_key:
+
+        raise RuntimeError(
+            "PEXELS_API_KEY is missing from .env"
+        )
+
+    query = _clean(
+        query
+    )
+
+    if not query:
+        return []
+
+    url = (
+        "https://api.pexels.com/videos/search"
+        f"?query={quote(query)}"
+        f"&per_page={per_page}"
+        f"&orientation={quote(orientation)}"
+    )
+
+    request = Request(
+        url,
+        headers={
+            "Authorization": api_key,
+            "User-Agent": "Youtube-Creator-Studio",
+        },
+    )
+
+    try:
+
+        with urlopen(
+            request,
+            timeout=45,
+        ) as response:
+
+            data = json.loads(
+                response.read().decode(
+                    "utf-8"
+                )
+            )
+
+    except Exception as exc:
+
+        raise RuntimeError(
+            "Pexels search failed:\n"
+            f"{exc}"
+        ) from exc
+
+    videos = data.get(
+        "videos",
+        []
+    )
+
+    if not isinstance(
+        videos,
+        list,
+    ):
+        return []
+
+    return [
+        x
+        for x in videos
+        if isinstance(
+            x,
+            dict,
+        )
+    ]
+
+
+# ============================================================
+# PEXELS VIDEO FILE SELECTION
+# ============================================================
+
+def _choose_video_file(
+    video: Dict[str, Any],
+) -> Optional[str]:
+
+    files = video.get(
+        "video_files",
+        [],
+    )
+
+    if not isinstance(
+        files,
+        list,
+    ):
+        return None
+
+    candidates = []
+
+    for item in files:
+
+        if not isinstance(
+            item,
+            dict,
+        ):
+            continue
+
+        link = item.get(
+            "link"
+        )
+
+        if not link:
+            continue
+
+        width = item.get(
+            "width"
+        ) or 0
+
+        height = item.get(
+            "height"
+        ) or 0
+
+        quality = str(
+            item.get(
+                "quality",
+                ""
+            )
+        ).lower()
+
+        # Prefer portrait footage.
+        portrait_score = (
+            1000
+            if height > width
+            else 0
+        )
+
+        # Prefer 720p-ish / 1080p-ish.
+        resolution_score = min(
+            int(width or 0),
+            int(height or 0),
+        )
+
+        quality_score = (
+            100
+            if quality == "hd"
+            else 0
+        )
+
+        score = (
+            portrait_score
+            + resolution_score
+            + quality_score
+        )
+
+        candidates.append(
+            (
+                score,
+                link,
+            )
+        )
+
+    if not candidates:
+        return None
+
+    candidates.sort(
+        reverse=True
+    )
+
+    return candidates[0][1]
+
+
+# ============================================================
+# PEXELS RESULT RELEVANCE
+# ============================================================
+
+def _video_id(video: Dict[str, Any]) -> str:
+    value = video.get("id")
+    return str(value) if value is not None else ""
+
+
+def _video_metadata_text(
+    video: Dict[str, Any],
+) -> str:
+    """Collect searchable metadata exposed by the Pexels response."""
+
+    values: List[str] = []
+
+    for key in ("url", "image", "id"):
+        value = video.get(key)
+        if value:
+            values.append(str(value))
+
+    user = video.get("user")
+    if isinstance(user, dict):
+        for key in ("name", "url"):
+            if user.get(key):
+                values.append(str(user[key]))
+
+    return " ".join(values).lower()
+
+
+def _query_tokens(query: str) -> List[str]:
+    return _meaningful_tokens(query, 20)
+
+
+def _score_pexels_result(
+    video: Dict[str, Any],
+    query: str,
+    query_rank: int = 0,
+) -> int:
+    """Score a Pexels result conservatively.
+
+    Pexels does not return a reliable semantic caption for every video,
+    so search relevance is the strongest signal. We therefore give the
+    first query a meaningful bonus, then use portrait/HD properties as
+    tie-breakers.
+    """
+
+    text = _video_metadata_text(video)
+    tokens = _query_tokens(query)
+
+    score = max(0, 120 - (query_rank * 20))
+
+    for token in tokens:
+        if token in text:
+            score += 4
+
+    files = video.get("video_files", [])
+    if isinstance(files, list):
+        best_width = 0
+        best_height = 0
+        best_quality = ""
+
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            width = int(item.get("width") or 0)
+            height = int(item.get("height") or 0)
+            quality = str(item.get("quality", "")).lower()
+
+            if height > best_height and height >= width:
+                best_width = width
+                best_height = height
+                best_quality = quality
+
+        if best_height > best_width:
+            score += 80
+        elif best_height and best_width:
+            score += 20
+
+        if best_quality == "hd":
+            score += 20
+
+    return score
+
+
+# ============================================================
+# DOWNLOAD
+# ============================================================
+
+def _download_video(
+    url: str,
+    output_path: Path,
+) -> Path:
+
+    output_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    request = Request(
+        url,
+        headers={
+            "User-Agent":
+                "Youtube-Creator-Studio",
+        },
+    )
+
+    try:
+
+        with urlopen(
+            request,
+            timeout=180,
+        ) as response:
+
+            data = response.read()
+
+    except Exception as exc:
+
+        raise RuntimeError(
+            "Could not download Pexels video:\n"
+            f"{exc}"
+        ) from exc
+
+    if len(data) < 10000:
+
+        raise RuntimeError(
+            "Downloaded Pexels video is unexpectedly small."
+        )
+
+    output_path.write_bytes(
+        data
+    )
+
+    return output_path
+
+
+# ============================================================
+# CLEAN OLD GENERATED SCENES
+# ============================================================
+
+def _clear_generated_scenes(
+    output_dir: Path,
+) -> None:
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    for pattern in (
+        "scene_*.mp4",
+        "scene_*.jpg",
+        "scene_*.jpeg",
+        "scene_*.png",
+        "scene_*.webp",
+    ):
+
+        for path in output_dir.glob(
+            pattern
+        ):
+
+            try:
+                path.unlink()
+
+            except OSError:
+                pass
+
+
+# ============================================================
+# GENERATE SIX SCENE VIDEOS
+# ============================================================
+
+
+# ============================================================
+# AI HORDE CHARACTER-STORY IMAGE GENERATION
+# ============================================================
+
+def _character_scene_text(scene: Dict[str, Any]) -> str:
+    """Extract only the actual story event from a Story Planner scene."""
+
+    values = [
+        _dict_get(
+            scene,
+            "scene_title",
+            "title",
+            "name",
+            "story_beat",
+            "beat",
+        ),
+        _dict_get(
+            scene,
+            "narration",
+            "voiceover",
+            "voice_over",
+            "spoken_text",
+            "dialogue",
+        ),
+        _dict_get(
+            scene,
+            "visual_prompt",
+            "visual_direction",
+            "scene_direction",
+            "visual",
+            "description",
+            "scene_description",
+            "action",
+            "purpose",
+        ),
+    ]
+
+    text = " ".join(
+        _strip_metadata(_clean(value))
+        for value in values
+        if value not in (None, "")
+    )
+
+    # Remove production labels if Qwen returned them inside a single field.
+    text = re.sub(
+        r"\b(?:visual description|camera shot|camera movement|lighting)\s*:\s*",
+        "",
+        text,
+        flags=re.I,
+    )
+
+    return _clean(text)
+
+
+def _character_image_prompt(
+    story_plan: Any,
+    scene: Dict[str, Any],
+    scene_number: int,
+    has_reference: bool = False,
+) -> str:
+    """Build a short, scene-specific AI Horde prompt.
+
+    Every scene is generated independently. The Story Planner event is the
+    source of truth for the action, while the Character Bible preserves
+    recurring character appearance. The prompt is intentionally compact so
+    AI Horde's replacement-filter limit is never exceeded.
+    """
+    topic = _get_topic(story_plan) or "children's adventure story"
+    bible = _character_bible_text(story_plan)
+    event = _character_scene_text(scene)
+    title = _get_scene_title(scene)
+
+    directions = {
+        1: "Hook: show the characters discovering the problem; active pose and strong reaction.",
+        2: "Discovery: show active exploring, searching or moving toward the important goal.",
+        3: "Challenge: show the obstacle or danger with clear physical action and reaction.",
+        4: "Action: show the most dynamic physical moment and interaction with the environment.",
+        5: "Resolution: show the characters actively solving the problem or reaching the solution.",
+        6: "Ending: show the successful conclusion with celebration, relief or joyful interaction.",
+    }
+
+    direction = directions.get(
+        scene_number,
+        "Show the characters physically performing the exact story event.",
+    )
+
+    prompt = f"""Create ONE finished vertical 9:16 frame for a polished 2D children's animated adventure.
+
+STORY: {topic}
+SCENE {scene_number}: {title or 'Story beat'}
+ACTUAL STORY EVENT: {event or 'Show the next concrete event in the story.'}
+SCENE ACTION: {direction}
+
+CHARACTER BIBLE — SOURCE OF TRUTH:
+{bible or 'Keep all fictional characters exactly as defined by the Story Planner.'}
+
+IMPORTANT:
+The characters MUST visibly perform the ACTUAL STORY EVENT. This is not a portrait or character sheet.
+Use a clearly different pose, body position, facial expression, camera angle and composition for this scene.
+Make important objects, obstacles, locations and goals from the event visible.
+
+CHARACTER CONTINUITY:
+Keep exact species, face, body proportions, colors, clothing and accessories.
+Toby stays a small green dinosaur with a bright orange backpack.
+Milo stays a small blue dinosaur with a bright yellow scarf.
+Luna stays a small purple dinosaur with a bright pink bow.
+Do not replace fictional characters with real animals, humans, toys, statues or photographs.
+
+STYLE:
+Polished colorful 2D children's animation, expressive faces, clean cartoon shapes, storybook environment,
+clear silhouettes, foreground/middle/background depth, cinematic composition, phone-friendly framing.
+Characters should be prominent but leave comfortable space around them.
+
+AVOID:
+photorealism, real people, random animals, character sheets, lineups, duplicate characters, wrong species,
+wrong colors, missing accessories, generic standing poses, repeated backgrounds, text, subtitles, logos,
+watermarks, UI, blurry images, cropped faces, deformed characters, extra limbs.
+
+Return only the finished image.""".strip()
+
+    # Keep a large safety margin below AI Horde's 7000-character filter limit.
+    if len(prompt) > 6400:
+        # Preserve the beginning, event and continuity while trimming the
+        # potentially verbose Character Bible first.
+        marker = "CHARACTER BIBLE — SOURCE OF TRUTH:"
+        bible_start = prompt.find(marker)
+        if bible_start >= 0:
+            bible_end = prompt.find("\n\nIMPORTANT:", bible_start)
+            if bible_end > bible_start:
+                available = max(300, 6400 - (len(prompt) - (bible_end - bible_start)))
+                compact_bible = _clean(bible)[:available]
+                prompt = prompt[:bible_start + len(marker)] + "\n" + compact_bible + prompt[bible_end:]
+
+    if len(prompt) > 6400:
+        prompt = prompt[:6350].rstrip() + "\nReturn only the finished image."
+
+    return prompt
+
+
+def _resize_character_image(path: Path) -> Path:
+    if Image is None:
+        raise RuntimeError(
+            "Pillow is required for character-story image generation. "
+            "Run: pip install Pillow"
+        )
+
+    with Image.open(path) as image:
+        image = image.convert("RGB")
+        image = image.resize(
+            (CHARACTER_IMAGE_WIDTH, CHARACTER_IMAGE_HEIGHT),
+            Image.Resampling.LANCZOS,
+        )
+        image.save(
+            path,
+            "JPEG",
+            quality=84,
+            optimize=True,
+        )
+
+    return path
+
+
+def _horde_request(
+    method: str,
+    path: str,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Make an AI Horde request using the verified requests/browser headers."""
+
+    api_key = _env_value(
+        "AI_HORDE_API_KEY",
+        AI_HORDE_ANONYMOUS_KEY,
+    ) or AI_HORDE_ANONYMOUS_KEY
+
+    url = f"{AI_HORDE_URL.rstrip('/')}/{path.lstrip('/')}"
+
+    headers = {
+        "apikey": api_key,
+        "Client-Agent": "Youtube-Creator-Studio:1.0",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/140.0.0.0 Safari/537.36"
+        ),
+    }
+
+    try:
+        response = requests.request(
+            method=method.upper(),
+            url=url,
+            headers=headers,
+            json=payload,
+            timeout=90,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"AI Horde network request failed ({method} {path}): {exc}"
+        ) from exc
+
+    if not response.ok:
+        raise RuntimeError(
+            f"AI Horde API request failed ({method} {path}) "
+            f"HTTP {response.status_code}: {response.text[:10000]}"
+        )
+
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"AI Horde returned non-JSON data ({method} {path}): "
+            f"{response.text[:2000]}"
+        ) from exc
+
+def _reference_image_base64(reference_path: Path) -> str:
+    """Return a compact WEBP base64 image for AI Horde img2img."""
+
+    if Image is None:
+        raise RuntimeError(
+            "Pillow is required for character-story image generation. "
+            "Run: pip install Pillow"
+        )
+
+    from io import BytesIO
+
+    with Image.open(reference_path) as image:
+        image = image.convert("RGB")
+        image.thumbnail((AI_HORDE_WIDTH, AI_HORDE_HEIGHT), Image.Resampling.LANCZOS)
+        buffer = BytesIO()
+        image.save(buffer, format="WEBP", quality=82, method=6)
+        return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _decode_horde_image(value: str) -> bytes:
+    """Decode an AI Horde generation result, supporting base64 or a URL."""
+
+    if not value:
+        raise RuntimeError("AI Horde returned an empty image result.")
+
+    if value.startswith("http://") or value.startswith("https://"):
+        request = Request(
+            value,
+            headers={"User-Agent": "Youtube-Creator-Studio"},
+        )
+        with urlopen(request, timeout=120) as response:
+            return response.read()
+
+    if value.startswith("data:") and "," in value:
+        value = value.split(",", 1)[1]
+
+    try:
+        return base64.b64decode(value)
+    except Exception as exc:
+        raise RuntimeError("AI Horde returned invalid image data.") from exc
+
+
+def _generate_ai_horde_character_image(
+    prompt: str,
+    output_path: Path,
+    reference_path: Optional[Path] = None,
+) -> Path:
+    """Generate one character-story image through the free AI Horde API.
+
+    Scene 1 is text-to-image. Later scenes use the previous scene as an
+    img2img reference so the recurring characters have a much better chance
+    of retaining their appearance. AI Horde is community-powered and can be
+    used anonymously with its lowest-priority API key.
+    """
+
+    negative_prompt = (
+        "photorealistic, photograph, real person, realistic human, "
+        "random animal, dinosaur toy, dinosaur model, museum statue, "
+        "character sheet, lineup, extra characters, duplicate character, "
+        "different species, different colors, wrong clothing, text, "
+        "subtitle, caption, logo, watermark, UI, interface, "
+        "production notes, camera labels, lighting labels, "
+        "visual description heading, blurry, cropped face, cut off body"
+    )
+
+    payload: Dict[str, Any] = {
+        "prompt": prompt,
+        "params": {
+            "width": AI_HORDE_WIDTH,
+            "height": AI_HORDE_HEIGHT,
+            "steps": AI_HORDE_STEPS,
+            "cfg_scale": AI_HORDE_CFG,
+            "sampler_name": "k_euler_a",
+            "scheduler": "karras",
+            "n_iter": 1,
+            "use_nsfw_censor": True,
+        },
+        "models": [
+            _env_value("AI_HORDE_MODEL", AI_HORDE_MODEL),
+        ],
+        "nsfw": False,
+        "slow_workers": True,
+        "extra_slow_workers": False,
+        "trusted_workers": False,
+        "validated_backends": True,
+        "shared": False,
+    }
+
+    print(
+        "[Video Agent] Submitting image to AI Horde "
+        f"(model={payload['models'][0]}, "
+        f"size={AI_HORDE_WIDTH}x{AI_HORDE_HEIGHT})..."
+    )
+
+    # Keep the complete request safely below AI Horde's 7000-character
+    # replacement-filter limit. The negative prompt is included in the same
+    # field because this API accepts the Stable Diffusion convention.
+    negative_suffix = f"\n\nNegative prompt: {negative_prompt}"
+    max_prompt_chars = 6400
+    available_prompt_chars = max_prompt_chars - len(negative_suffix)
+    if available_prompt_chars < 1000:
+        raise RuntimeError("AI Horde prompt configuration is unexpectedly large.")
+    payload["prompt"] = prompt[:available_prompt_chars].rstrip() + negative_suffix
+
+    response = _horde_request(
+        "POST",
+        "/generate/async",
+        payload,
+    )
+
+    request_id = str(response.get("id") or "").strip()
+    if not request_id:
+        raise RuntimeError(
+            "AI Horde did not return a generation request ID: "
+            f"{response}"
+        )
+
+    print(
+        f"[Video Agent] AI Horde request queued: {request_id} "
+        f"(kudos={response.get('kudos', 'unknown')})"
+    )
+
+    deadline = time.time() + AI_HORDE_TIMEOUT
+    last_report = 0.0
+
+    while time.time() < deadline:
+        check = _horde_request(
+            "GET",
+            f"/generate/check/{request_id}",
+        )
+
+        now = time.time()
+        if now - last_report >= 8:
+            print(
+                "[Video Agent] AI Horde queue: "
+                f"position={check.get('queue_position', '?')} | "
+                f"waiting={check.get('waiting', '?')} | "
+                f"processing={check.get('processing', '?')} | "
+                f"finished={check.get('finished', '?')}"
+            )
+            last_report = now
+
+        if check.get("faulted"):
+            raise RuntimeError(
+                f"AI Horde generation faulted: {check}"
+            )
+
+        if check.get("is_possible") is False:
+            raise RuntimeError(
+                "AI Horde currently has no eligible worker for this request. "
+                f"Status: {check}"
+            )
+
+        if check.get("done") or int(check.get("finished") or 0) > 0:
+            break
+
+        time.sleep(5)
+    else:
+        raise RuntimeError(
+            "AI Horde generation timed out after "
+            f"{AI_HORDE_TIMEOUT} seconds. Request ID: {request_id}"
+        )
+
+    # The full status endpoint is intentionally called only after completion;
+    # AI Horde documents it as rate-limited and asks clients to use /check
+    # while a request is running.
+    status = _horde_request(
+        "GET",
+        f"/generate/status/{request_id}",
+    )
+
+    generations = status.get("generations") or []
+    if not generations:
+        raise RuntimeError(
+            "AI Horde reported completion but returned no generated image. "
+            f"Status: {status}"
+        )
+
+    generation = generations[0] or {}
+    if generation.get("censored"):
+        raise RuntimeError("AI Horde censored the generated character scene.")
+
+    image_bytes = _decode_horde_image(
+        str(generation.get("img") or "")
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(image_bytes)
+
+    if output_path.stat().st_size < 1000:
+        raise RuntimeError(
+            f"AI Horde returned an unexpectedly small image: {output_path}"
+        )
+
+    return _resize_character_image(output_path)
+
+
+def _animate_character_image(
+    image_path: Path,
+    output_path: Path,
+    duration: float,
+    width: int,
+    height: int,
+    fps: int,
+    scene_index: int,
+) -> Path:
+    """Turn a still illustration into a noticeably moving Ken-Burns shot.
+
+    AI Horde creates still images, so this is camera motion rather than true
+    limb animation. Each scene gets a different movement direction to avoid
+    the previous six-identical-scene feeling.
+    """
+    ffmpeg = _find_ffmpeg()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    duration = max(0.8, float(duration))
+    movement = scene_index % 6
+
+    # The source is portrait. Scale up slightly so zoom/pan has room to move.
+    # Expressions are deliberately stronger than the previous 1.10x zoom.
+    motions = [
+        ("min(zoom+0.0028,1.18)", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"),
+        ("min(zoom+0.0025,1.16)", "(iw-iw/zoom)*0.10", "ih/2-(ih/zoom/2)"),
+        ("min(zoom+0.0025,1.16)", "(iw-iw/zoom)*0.90", "ih/2-(ih/zoom/2)"),
+        ("min(zoom+0.0026,1.17)", "iw/2-(iw/zoom/2)", "(ih-ih/zoom)*0.12"),
+        ("min(zoom+0.0026,1.17)", "(iw-iw/zoom)*0.78", "(ih-ih/zoom)*0.82"),
+        ("min(zoom+0.0028,1.18)", "(iw-iw/zoom)*0.22", "(ih-ih/zoom)*0.78"),
+    ]
+    zoom_expr, x_expr, y_expr = motions[movement]
+
+    filter_graph = (
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},"
+        f"zoompan=z='{zoom_expr}':"
+        f"x='{x_expr}':"
+        f"y='{y_expr}':"
+        f"d=1:s={width}x{height}:fps={fps},"
+        "setsar=1,format=yuv420p"
+    )
+
+    command = [
+        ffmpeg, "-y", "-loop", "1", "-i", str(image_path),
+        "-t", f"{duration:.3f}", "-vf", filter_graph, "-an",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "24",
+        "-pix_fmt", "yuv420p", "-r", str(fps),
+        "-movflags", "+faststart", str(output_path),
+    ]
+
+    _run_command(command, timeout=max(180, int(duration * 30)))
+
+    if not output_path.exists() or output_path.stat().st_size < 10000:
+        raise RuntimeError(f"FFmpeg did not create a valid character scene: {output_path}")
+
+    return output_path
+
+
+def _generate_character_story_assets(
+    story_plan: Any,
+    output_dir: Path,
+    width: int,
+    height: int,
+    fps: int,
+) -> List[Path]:
+    """Generate six consistent character-story scenes without Pexels."""
+
+    scenes = _get_scenes(story_plan)
+    if len(scenes) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Character Story requires exactly {SCENE_COUNT} scenes; "
+            f"received {len(scenes)}."
+        )
+
+    # AI Horde can be used anonymously with its public lowest-priority key,
+    # so no paid Gemini/Replicate account is required for Character Stories.
+    horde_key = _env_value("AI_HORDE_API_KEY", AI_HORDE_ANONYMOUS_KEY)
+    if not horde_key:
+        raise RuntimeError(
+            "AI Horde configuration is missing. Set AI_HORDE_API_KEY in .env "
+            "or use the anonymous default."
+        )
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    image_dir = output_dir / "character_images"
+    image_dir.mkdir(parents=True, exist_ok=True)
+
+    _clear_generated_scenes(output_dir)
+    if GENERATED_SCENE_DIR.resolve() != output_dir.resolve():
+        _clear_generated_scenes(GENERATED_SCENE_DIR)
+
+    # Remove old character images so a previous topic can never leak into
+    # the current video.
+    for pattern in ("scene_*.jpg", "scene_*.jpeg", "scene_*.png", "scene_*.webp"):
+        for old in image_dir.glob(pattern):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+    try:
+        import streamlit as st
+        voice_package = (
+            st.session_state.get("voice_package")
+            or st.session_state.get("voice")
+        )
+    except Exception:
+        voice_package = None
+
+    try:
+        durations = _scene_durations(voice_package, SCENE_COUNT) if voice_package else [5.0] * SCENE_COUNT
+    except Exception:
+        durations = [5.0] * SCENE_COUNT
+
+    generated: List[Path] = []
+    manifest: List[Dict[str, Any]] = []
+
+    print("\n" + "=" * 70)
+    print("[Video Agent] CHARACTER STORY MODE")
+    print(f"[Video Agent] Topic: {_get_topic(story_plan)}")
+    print(f"[Video Agent] Image model: {_env_value('AI_HORDE_MODEL', AI_HORDE_MODEL)}")
+    print("[Video Agent] Pexels is DISABLED for this story.")
+    print("[Video Agent] Independent scene generation: ON (no img2img reuse)")
+    print("=" * 70)
+
+    for index, scene in enumerate(scenes, start=1):
+        image_path = image_dir / f"scene_{index:02d}.jpg"
+        video_path = output_dir / f"scene_{index:02d}.mp4"
+
+        prompt = _character_image_prompt(
+            story_plan,
+            scene,
+            index,
+            False,
+        )
+
+        print(f"\n[Video Agent] Character scene {index}/6")
+        print(f"[Video Agent] Story event: {_character_scene_text(scene)}")
+        print("[Video Agent] Generating character-consistent illustration...")
+
+        try:
+            _generate_ai_horde_character_image(
+                prompt,
+                image_path,
+                None,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Character scene {index} generation failed: {exc}"
+            ) from exc
+
+        _animate_character_image(
+            image_path,
+            video_path,
+            durations[index - 1],
+            width,
+            height,
+            fps,
+            index - 1,
+        )
+
+        generated.append(video_path)
+
+        manifest.append({
+            "scene": index,
+            "title": _get_scene_title(scene),
+            "narration": _get_scene_narration(scene),
+            "story_event": _character_scene_text(scene),
+            "image_path": str(image_path.resolve()),
+            "video_path": str(video_path.resolve()),
+            "generator": AI_HORDE_MODEL,
+        })
+
+        print(f"[Video Agent] Scene {index}/6 ready: {video_path}")
+
+    manifest_path = output_dir / "scene_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "mode": "character_story",
+                "topic": _get_topic(story_plan),
+                "character_bible": _character_bible_text(story_plan),
+                "scene_count": SCENE_COUNT,
+                "generator": AI_HORDE_MODEL,
+                "image_size": f"{AI_HORDE_WIDTH}x{AI_HORDE_HEIGHT}",
+                "scenes": manifest,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    return generated
+def generate_uploaded_scene_assets(
+    story_plan: Any,
+    source_images: List[Any],
+    output_dir: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+    voice_package: Any = None,
+) -> List[Path]:
+    """
+    Convert six user-uploaded scene images into six vertical MP4 scene videos.
+
+    IMPORTANT:
+    - Uses the uploaded images exactly as the visual source.
+    - Does NOT generate new AI images.
+    - Does NOT use Pexels.
+    - Does NOT reuse character-story images.
+    - Preserves the complete uploaded image using FIT + PAD rather than
+      aggressive CENTER CROP, so heads/faces/objects are not unnecessarily cut.
+    - Adds subtle FFmpeg motion for a more natural video result.
+    - Uses voice-scene durations when available.
+    """
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # ------------------------------------------------------------
+    # Validate source images
+    # ------------------------------------------------------------
+
+    if not source_images:
+        raise RuntimeError(
+            "No uploaded scene images were provided."
+        )
+
+    if len(source_images) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Uploaded-image mode requires exactly {SCENE_COUNT} images. "
+            f"Received {len(source_images)}."
+        )
+
+    # Convert uploaded objects / paths into real Path objects.
+    image_paths: List[Path] = []
+
+    for index, item in enumerate(source_images, start=1):
+        value = item
+
+        # Streamlit UploadedFile
+        if hasattr(item, "name") and hasattr(item, "getbuffer"):
+            filename = Path(str(item.name)).name
+            destination = (
+                output_dir.parent
+                / "uploaded_scene_inputs"
+                / f"scene_{index:02d}_{filename}"
+            )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+
+            try:
+                destination.write_bytes(item.getbuffer())
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Could not save uploaded image {index}: {exc}"
+                ) from exc
+
+            value = destination
+
+        # Dictionaries sometimes contain a path.
+        elif isinstance(item, dict):
+            value = (
+                item.get("path")
+                or item.get("file")
+                or item.get("file_path")
+                or item.get("image_path")
+                or item.get("local_path")
+            )
+
+        if value is None:
+            raise RuntimeError(
+                f"Uploaded scene image {index} has no usable path."
+            )
+
+        path = Path(str(value))
+
+        if not path.exists():
+            raise RuntimeError(
+                f"Uploaded scene image {index} does not exist:\n{path}"
+            )
+
+        if path.stat().st_size == 0:
+            raise RuntimeError(
+                f"Uploaded scene image {index} is empty:\n{path}"
+            )
+
+        image_paths.append(path)
+
+    # ------------------------------------------------------------
+    # Scene durations
+    # ------------------------------------------------------------
+
+    try:
+        durations = (
+            _scene_durations(voice_package, SCENE_COUNT)
+            if voice_package
+            else [5.0] * SCENE_COUNT
+        )
+    except Exception:
+        durations = [5.0] * SCENE_COUNT
+
+    if len(durations) != SCENE_COUNT:
+        durations = [5.0] * SCENE_COUNT
+
+    # ------------------------------------------------------------
+    # Clean previous uploaded scenes
+    # ------------------------------------------------------------
+
+    _clear_generated_scenes(output_dir)
+
+    generated: List[Path] = []
+    manifest: List[Dict[str, Any]] = []
+
+    scenes = _get_scenes(story_plan)
+
+    if len(scenes) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Story Planner must provide exactly {SCENE_COUNT} scenes. "
+            f"Received {len(scenes)}."
+        )
+
+    print("\n" + "=" * 70)
+    print("[Video Agent] UPLOADED IMAGE MODE")
+    print(f"[Video Agent] Topic: {_get_topic(story_plan)}")
+    print(f"[Video Agent] Images received: {len(image_paths)}")
+    print("[Video Agent] AI image generation: DISABLED")
+    print("[Video Agent] Pexels: DISABLED")
+    print("[Video Agent] Image framing: FIT + PAD")
+    print("[Video Agent] Full image preservation: ON")
+    print("=" * 70)
+
+    # ------------------------------------------------------------
+    # Create six scene videos
+    # ------------------------------------------------------------
+
+    for index, image_path in enumerate(image_paths, start=1):
+
+        output_path = output_dir / f"scene_{index:02d}.mp4"
+        duration = max(1.0, float(durations[index - 1]))
+
+        print("\n" + "-" * 70)
+        print(f"[Video Agent] Uploaded scene {index}/{SCENE_COUNT}")
+        print(f"[Video Agent] Source: {image_path}")
+        print(f"[Video Agent] Duration: {duration:.2f}s")
+        print("[Video Agent] Preserving complete image...")
+
+        # --------------------------------------------------------
+        # IMPORTANT:
+        # Do NOT use a center crop here.
+        #
+        # scale='force_original_aspect_ratio=decrease'
+        # followed by pad() keeps the entire image visible.
+        #
+        # This specifically prevents problems such as:
+        # - head being cut
+        # - face being cut
+        # - cat being cut
+        # - top/bottom subject disappearing
+        # --------------------------------------------------------
+
+        target_w = int(width)
+        target_h = int(height)
+
+        # Small alternating zoom gives motion without pushing the
+        # subject outside the frame.
+        if index % 2 == 0:
+            zoom_expression = (
+                "zoompan="
+                "z='min(zoom+0.0008,1.04)':"
+                "x='iw/2-(iw/zoom/2)':"
+                "y='ih/2-(ih/zoom/2)':"
+                f"d=1:s={target_w}x{target_h}:fps={fps}"
+            )
+        else:
+            zoom_expression = (
+                "zoompan="
+                "z='if(lte(zoom,1.0),1.0,max(zoom-0.0008,0.96))':"
+                "x='iw/2-(iw/zoom/2)':"
+                "y='ih/2-(ih/zoom/2)':"
+                f"d=1:s={target_w}x{target_h}:fps={fps}"
+            )
+
+        # First fit the entire image into the target frame.
+        # Then pad the remaining area.
+        #
+        # The zoompan works on the already fitted image and therefore
+        # cannot perform the old aggressive center crop.
+        filter_graph = (
+            f"scale={target_w}:{target_h}:"
+            "force_original_aspect_ratio=decrease,"
+            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,"
+            "setsar=1,"
+            f"fps={fps},"
+            f"format=yuv420p,"
+            f"trim=duration={duration:.3f},"
+            "setpts=PTS-STARTPTS"
+        )
+
+        # --------------------------------------------------------
+        # Use simple fitted-image animation.
+        #
+        # We intentionally avoid _animate_character_image() here
+        # because uploaded images must be treated as finished artwork
+        # and should not receive character-generation-specific framing.
+        # --------------------------------------------------------
+
+        command = [
+            _find_ffmpeg(),
+            "-y",
+            "-loop",
+            "1",
+            "-i",
+            str(image_path),
+            "-t",
+            f"{duration:.3f}",
+            "-vf",
+            filter_graph,
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            str(fps),
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+
+        try:
+            _run_command(
+                command,
+                timeout=max(180, int(duration * 30)),
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to create uploaded scene {index}: {exc}"
+            ) from exc
+
+        if (
+            not output_path.exists()
+            or output_path.stat().st_size < 10000
+        ):
+            raise RuntimeError(
+                f"FFmpeg did not create a valid uploaded scene video: "
+                f"{output_path}"
+            )
+
+        generated.append(output_path)
+
+        scene = scenes[index - 1]
+
+        manifest.append(
+            {
+                "scene": index,
+                "title": _get_scene_title(scene),
+                "narration": _get_scene_narration(scene),
+                "source_image": str(image_path.resolve()),
+                "video_path": str(output_path.resolve()),
+                "duration": duration,
+                "mode": "uploaded_image",
+                "framing": "fit_pad_full_image",
+            }
+        )
+
+        print(
+            f"[Video Agent] Uploaded scene {index}/{SCENE_COUNT} ready:"
+        )
+        print(f"    {output_path}")
+
+    # ------------------------------------------------------------
+    # Final validation
+    # ------------------------------------------------------------
+
+    if len(generated) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Video Agent created {len(generated)} uploaded scenes "
+            f"instead of {SCENE_COUNT}."
+        )
+
+    # ------------------------------------------------------------
+    # Manifest
+    # ------------------------------------------------------------
+
+    manifest_path = output_dir / "scene_manifest.json"
+
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "mode": "uploaded_image",
+                "topic": _get_topic(story_plan),
+                "scene_count": SCENE_COUNT,
+                "width": width,
+                "height": height,
+                "fps": fps,
+                "framing": "fit_pad_full_image",
+                "full_image_preservation": True,
+                "scenes": manifest,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    print("\n" + "=" * 70)
+    print(
+        "[Video Agent] Six uploaded-image scene videos "
+        "created successfully."
+    )
+    print(f"[Video Agent] Scene manifest: {manifest_path}")
+    print("=" * 70)
+
+    return generated
+
+# ============================================================
+# UPLOADED SCENE IMAGE -> MOVING VIDEO ASSETS
+# ============================================================
+
+def generate_uploaded_scene_assets(
+    story_plan: Any,
+    source_images: List[Path],
+    output_dir: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+    voice_package: Optional[Dict[str, Any]] = None,
+) -> List[Path]:
+    """
+    Convert six user-uploaded scene images into six MP4 scene clips.
+
+    This function is used by views.video_creator.py when the user chooses
+    uploaded images instead of automatically generated character scenes.
+
+    Each uploaded image becomes one moving 9:16 scene using the existing
+    FFmpeg motion helper. No Pexels or AI image generation is used here.
+    """
+
+    def generate_uploaded_scene_assets(
+    story_plan: Any,
+    source_images: Sequence[str | Path],
+    output_dir: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+    voice_package: Optional[Dict[str, Any]] = None,
+):
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if not source_images:
+        raise RuntimeError(
+            "No uploaded scene images were provided."
+        )
+
+    if len(source_images) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Expected exactly {SCENE_COUNT} uploaded scene images, "
+            f"but received {len(source_images)}."
+        )
+
+    # Remove old uploaded scene videos so scenes from a previous project
+    # can never leak into the current video.
+    for old_file in output_dir.glob("scene_*.mp4"):
+        try:
+            old_file.unlink()
+        except OSError:
+            pass
+
+    # Get scene durations from the existing voice package.
+    try:
+        if voice_package:
+            durations = _scene_durations(
+                voice_package,
+                SCENE_COUNT,
+            )
+        else:
+            durations = [5.0] * SCENE_COUNT
+    except Exception:
+        durations = [5.0] * SCENE_COUNT
+
+    if len(durations) != SCENE_COUNT:
+        durations = [5.0] * SCENE_COUNT
+
+    generated: List[Path] = []
+
+    print("\n" + "=" * 70)
+    print("[Video Agent] UPLOADED IMAGE MODE")
+    print("[Video Agent] Pexels: DISABLED")
+    print("[Video Agent] AI image generation: DISABLED")
+    print("[Video Agent] Applying FFmpeg motion to uploaded images")
+    print("=" * 70)
+
+    for index, image_path in enumerate(
+        source_images,
+        start=1,
+    ):
+        image_path = Path(image_path)
+
+        if not image_path.exists():
+            raise RuntimeError(
+                f"Uploaded scene image {index} was not found:\n"
+                f"{image_path}"
+            )
+
+        output_path = (
+            output_dir
+            / f"scene_{index:02d}.mp4"
+        )
+
+        duration = max(
+            float(durations[index - 1]),
+            1.0,
+        )
+
+        print(
+            f"[Video Agent] Uploaded scene "
+            f"{index}/{SCENE_COUNT}: {image_path.name}"
+        )
+
+        # Reuse the existing image-animation helper already present
+        # in this Video Agent. This keeps the uploaded-image path
+        # consistent with the character-scene rendering pipeline.
+        _animate_character_image(
+            image_path,
+            output_path,
+            duration,
+            width,
+            height,
+            fps,
+            index - 1,
+        )
+
+        if (
+            not output_path.exists()
+            or output_path.stat().st_size < 10000
+        ):
+            raise RuntimeError(
+                f"FFmpeg did not create a valid uploaded scene video "
+                f"for Scene {index}:\n{output_path}"
+            )
+
+        generated.append(output_path)
+
+        print(
+            f"[Video Agent] Scene {index}/{SCENE_COUNT} ready:"
+        )
+        print(
+            f"    {output_path}"
+        )
+
+    if len(generated) != SCENE_COUNT:
+        raise RuntimeError(
+            "Video Agent failed to create exactly "
+            f"{SCENE_COUNT} uploaded scene videos. "
+            f"Created {len(generated)}."
+        )
+
+    # Create a small manifest for debugging/traceability.
+    manifest_path = (
+        output_dir / "scene_manifest.json"
+    )
+
+    manifest = []
+
+    for index, path in enumerate(
+        generated,
+        start=1,
+    ):
+        manifest.append(
+            {
+                "scene": index,
+                "source_image": str(
+                    Path(source_images[index - 1]).resolve()
+                ),
+                "video_path": str(
+                    path.resolve()
+                ),
+                "duration_seconds": durations[index - 1],
+                "mode": "uploaded_image",
+            }
+        )
+
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "mode": "uploaded_image",
+                "scene_count": SCENE_COUNT,
+                "scenes": manifest,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    print("\n" + "=" * 70)
+    print(
+        "[Video Agent] Six uploaded scene videos "
+        "created successfully."
+    )
+    print(
+        f"[Video Agent] Scene manifest: {manifest_path}"
+    )
+    print("=" * 70)
+
+    return generated
+
+def generate_character_scene_assets(
+    story_plan: Any,
+    output_dir: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    mode: Optional[str] = None,
+) -> List[Path]:
+    """Generate six scene videos.
+
+    Character stories use AI Horde image generation with the Character Bible.
+    Factual/documentary stories continue using scene-specific Pexels footage.
+    """
+
+    if is_character_story(story_plan):
+        return _generate_character_story_assets(
+            story_plan,
+            Path(output_dir),
+            width,
+            height,
+            DEFAULT_FPS,
+        )
+
+    del width
+    del height
+    del mode
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    scenes = _get_scenes(story_plan)
+    if len(scenes) != SCENE_COUNT:
+        raise RuntimeError(
+            "Story Planner must provide exactly "
+            f"{SCENE_COUNT} scenes. Received: {len(scenes)}"
+        )
+
+    prompts = get_scene_prompts(story_plan)
+    paths: List[Path] = []
+    used_video_ids: set[str] = set()
+    manifest: List[Dict[str, Any]] = []
+
+    _clear_generated_scenes(output_dir)
+
+    if GENERATED_SCENE_DIR.resolve() != output_dir.resolve():
+        _clear_generated_scenes(GENERATED_SCENE_DIR)
+
+    for i in range(SCENE_COUNT):
+        scene_number = i + 1
+        output_path = output_dir / f"scene_{scene_number:02d}.mp4"
+        queries = _scene_search_queries(story_plan, i)
+
+        print("\n" + "=" * 70)
+        print(f"[Video Agent] SCENE {scene_number}/6")
+        print(f"[Video Agent] Topic: {_get_topic(story_plan)}")
+        print(f"[Video Agent] Story direction: {prompts[i]}")
+        print("[Video Agent] Scene-specific search queries:")
+        for n, q in enumerate(queries, 1):
+            print(f"    {n}. {q}")
+
+        collected: Dict[str, Tuple[Dict[str, Any], int, str]] = {}
+
+        for query_rank, query in enumerate(queries):
+            videos = _pexels_search(
+                query=query,
+                per_page=20,
+                orientation="portrait",
+            )
+
+            # Portrait is preferred for Shorts. If Pexels has no portrait
+            # result for a very specific concept, search landscape too;
+            # normalization later crops it safely to 9:16.
+            if not videos:
+                videos = _pexels_search(
+                    query=query,
+                    per_page=20,
+                    orientation="landscape",
+                )
+
+            for video in videos:
+                vid = _video_id(video)
+                # If Pexels did not expose an id, use the page URL as a
+                # stable deduplication key.
+                key = vid or str(video.get("url") or video.get("image") or "")
+                if not key:
+                    continue
+                if key in used_video_ids:
+                    continue
+
+                previous = collected.get(key)
+                candidate = (video, query_rank, query)
+                if previous is None or query_rank < previous[1]:
+                    collected[key] = candidate
+
+        if not collected:
+            raise RuntimeError(
+                f"No scene-specific Pexels footage was found for Scene {scene_number}.\n\n"
+                f"Queries tried:\n" + "\n".join(f"- {q}" for q in queries)
+            )
+
+        ranked = sorted(
+            collected.values(),
+            key=lambda item: _score_pexels_result(
+                item[0], item[2], item[1]
+            ),
+            reverse=True,
+        )
+
+        selected_video: Optional[Dict[str, Any]] = None
+        selected_url: Optional[str] = None
+        selected_query = ""
+        selected_id = ""
+        selected_source = ""
+
+        for video, query_rank, query in ranked:
+            candidate = _choose_video_file(video)
+            if not candidate:
+                continue
+
+            vid = _video_id(video) or str(
+                video.get("url") or video.get("image") or ""
+            )
+            if vid in used_video_ids:
+                continue
+
+            selected_video = video
+            selected_url = candidate
+            selected_query = query
+            selected_id = _video_id(video)
+            selected_source = str(video.get("url") or "")
+            break
+
+        if selected_video is None or selected_url is None:
+            raise RuntimeError(
+                f"Pexels returned results for Scene {scene_number}, "
+                "but no new downloadable MP4 was available. "
+                "A previously used clip is not allowed to be reused."
+            )
+
+        print(f"[Video Agent] Selected query: {selected_query}")
+        print(f"[Video Agent] Pexels source: {selected_source or 'unknown'}")
+        print("[Video Agent] Downloading scene-specific moving footage...")
+
+        _download_video(selected_url, output_path)
+
+        if not output_path.exists() or output_path.stat().st_size < 10000:
+            raise RuntimeError(
+                f"Scene {scene_number} video file is invalid or empty: {output_path}"
+            )
+
+        used_video_ids.add(selected_id or selected_source)
+        paths.append(output_path)
+
+        scene = scenes[i]
+        manifest.append({
+            "scene": scene_number,
+            "title": _get_scene_title(scene),
+            "narration": _get_scene_narration(scene),
+            "visual_direction": prompts[i],
+            "queries_tried": queries,
+            "selected_query": selected_query,
+            "pexels_video_id": selected_id,
+            "pexels_source_url": selected_source,
+            "local_path": str(output_path.resolve()),
+        })
+
+        print(f"[Video Agent] Scene {scene_number}/6 ready:")
+        print(f"    {output_path}")
+
+    if len(paths) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Video Agent failed to create exactly {SCENE_COUNT} scenes. "
+            f"Created {len(paths)}."
+        )
+
+    manifest_path = output_dir / "scene_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "topic": _get_topic(story_plan),
+                "scene_count": SCENE_COUNT,
+                "scenes": manifest,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    print("\n" + "=" * 70)
+    print("[Video Agent] Six unique scene videos created successfully.")
+    print(f"[Video Agent] Scene manifest: {manifest_path}")
+    print("=" * 70)
+
+    return paths
+
+
+# ============================================================
+# UPLOADED SCENE IMAGE PIPELINE
+# ============================================================
+
+def _uploaded_image_path(source: Any, destination: Path) -> Path:
+    """Materialize one uploaded scene image as a local file.
+
+    Supports normal filesystem paths, Streamlit UploadedFile objects, bytes,
+    and file-like objects. This keeps the Video Creator UI independent from
+    the exact upload object it receives.
+    """
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    if isinstance(source, (str, Path)):
+        source_path = Path(str(source))
+        if not source_path.exists():
+            raise FileNotFoundError(f"Uploaded scene image was not found: {source_path}")
+        shutil.copy2(source_path, destination)
+        return destination
+
+    if isinstance(source, (bytes, bytearray)):
+        destination.write_bytes(bytes(source))
+        return destination
+
+    # Streamlit UploadedFile and most file-like upload objects expose getvalue().
+    getter = getattr(source, "getvalue", None)
+    if callable(getter):
+        data = getter()
+        if data:
+            destination.write_bytes(bytes(data))
+            return destination
+
+    # Some upload wrappers expose read().
+    reader = getattr(source, "read", None)
+    if callable(reader):
+        try:
+            data = reader()
+        except TypeError:
+            data = None
+        if data:
+            destination.write_bytes(bytes(data))
+            return destination
+
+    raise TypeError(
+        "Unsupported uploaded scene image type. Expected a Path, bytes, "
+        "Streamlit UploadedFile, or file-like object."
+    )
+
+
+def _animate_uploaded_image(
+    image_path: Path,
+    output_path: Path,
+    duration: float,
+    width: int,
+    height: int,
+    fps: int,
+    scene_index: int,
+) -> Path:
+    """Create a safe 9:16 MP4 from an uploaded image.
+
+    The key difference from the old image animation is that the original
+    artwork is ALWAYS fitted inside the 9:16 canvas before motion is applied.
+    Therefore faces, heads, feet, pets and other important content cannot be
+    cropped simply because the source image has a different aspect ratio.
+    """
+    ffmpeg = _find_ffmpeg()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    duration = max(0.8, float(duration))
+    frames = max(fps, int(math.ceil(duration * fps)))
+
+    # Fit the complete uploaded image inside the Shorts frame.  Padding is
+    # intentional: preserving the complete user-provided composition is more
+    # important than forcing a crop.
+    fit = (
+        f"scale=w='min({width},iw*{height}/ih)':"
+        f"h='min({height},ih*{width}/iw)',"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+        "setsar=1"
+    )
+
+    # A very small zoom (1.00 -> 1.015) gives life to the still without the
+    # aggressive crop that caused heads to be cut in earlier scenes.
+    direction = scene_index % 4
+    if direction == 0:
+        x = "iw/2-(iw/zoom/2)"
+        y = "ih/2-(ih/zoom/2)"
+    elif direction == 1:
+        x = "(iw-iw/zoom)*0.35"
+        y = "ih/2-(ih/zoom/2)"
+    elif direction == 2:
+        x = "(iw-iw/zoom)*0.65"
+        y = "ih/2-(ih/zoom/2)"
+    else:
+        x = "iw/2-(iw/zoom/2)"
+        y = "(ih-ih/zoom)*0.35"
+
+    filter_graph = (
+        f"{fit},"
+        f"zoompan=z='min(zoom+0.00025,1.015)':"
+        f"x='{x}':y='{y}':d=1:s={width}x{height}:fps={fps},"
+        "fade=t=in:st=0:d=0.20,"
+        f"fade=t=out:st={max(0.2, duration-0.25):.3f}:d=0.25,"
+        "format=yuv420p"
+    )
+
+    command = [
+        ffmpeg, "-y",
+        "-loop", "1",
+        "-i", str(image_path),
+        "-t", f"{duration:.3f}",
+        "-vf", filter_graph,
+        "-an",
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-crf", "20",
+        "-pix_fmt", "yuv420p",
+        "-r", str(fps),
+        "-movflags", "+faststart",
+        str(output_path),
+    ]
+
+    _run_command(command, timeout=max(180, int(duration * 30)))
+
+    if not output_path.exists() or output_path.stat().st_size < 10000:
+        raise RuntimeError(
+            f"FFmpeg did not create a valid uploaded scene: {output_path}"
+        )
+
+    return output_path
+
+
+def generate_uploaded_scene_assets(
+    story_plan: Any,
+    source_images: Sequence[Any],
+    output_dir: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+    voice_package: Any = None,
+) -> List[Path]:
+    """Generate exactly six scene videos from user-uploaded scene images.
+
+    This is the missing public function expected by views/video_creator.py.
+    It deliberately does NOT call Pexels or AI image generation. The uploaded
+    images are the visual source of truth and are converted into six timed,
+    portrait MP4 scenes using FFmpeg.
+    """
+    scenes = _get_scenes(story_plan)
+    if len(scenes) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Uploaded-image mode requires exactly {SCENE_COUNT} Story Planner scenes; "
+            f"received {len(scenes)}."
+        )
+
+    if source_images is None:
+        raise RuntimeError("No uploaded scene images were supplied.")
+
+    source_list = list(source_images)
+    if len(source_list) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Uploaded-image mode requires exactly {SCENE_COUNT} images; "
+            f"received {len(source_list)}."
+        )
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    image_dir = output_dir / "uploaded_images"
+    image_dir.mkdir(parents=True, exist_ok=True)
+
+    _clear_generated_scenes(output_dir)
+
+    try:
+        durations = _scene_durations(voice_package, SCENE_COUNT)
+    except Exception as exc:
+        raise RuntimeError(
+            "Could not determine scene durations from the current Voice Creator package. "
+            "Generate the voice package first."
+        ) from exc
+
+    generated: List[Path] = []
+    manifest: List[Dict[str, Any]] = []
+
+    print("\n" + "=" * 70)
+    print("[Video Agent] UPLOADED IMAGE MODE")
+    print(f"[Video Agent] Topic: {_get_topic(story_plan)}")
+    print(f"[Video Agent] Images: {len(source_list)}/6")
+    print("[Video Agent] Pexels: DISABLED")
+    print("[Video Agent] AI image generation: DISABLED")
+    print("[Video Agent] Framing: FULL IMAGE PRESERVED — no aggressive crop")
+    print("=" * 70)
+
+    for index, source in enumerate(source_list, start=1):
+        suffix = ".png"
+        original_name = getattr(source, "name", "")
+        if original_name:
+            candidate_suffix = Path(str(original_name)).suffix.lower()
+            if candidate_suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+                suffix = candidate_suffix
+
+        image_path = image_dir / f"scene_{index:02d}{suffix}"
+        video_path = output_dir / f"scene_{index:02d}.mp4"
+
+        _uploaded_image_path(source, image_path)
+
+        # Validate that Pillow/FFmpeg can actually read the image before
+        # attempting a long encode.
+        if Image is not None:
+            try:
+                with Image.open(image_path) as check:
+                    check.verify()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Uploaded image for Scene {index} is invalid: {exc}"
+                ) from exc
+
+        print(f"\n[Video Agent] Uploaded scene {index}/6")
+        print(f"[Video Agent] Source: {image_path}")
+        print(f"[Video Agent] Duration: {durations[index - 1]:.2f}s")
+        print("[Video Agent] Preserving the complete image before applying gentle motion...")
+
+        _animate_uploaded_image(
+            image_path=image_path,
+            output_path=video_path,
+            duration=durations[index - 1],
+            width=int(width),
+            height=int(height),
+            fps=int(fps),
+            scene_index=index - 1,
+        )
+
+        generated.append(video_path)
+        manifest.append({
+            "scene": index,
+            "title": _get_scene_title(scenes[index - 1]),
+            "narration": _get_scene_narration(scenes[index - 1]),
+            "source_image": str(image_path.resolve()),
+            "video_path": str(video_path.resolve()),
+            "duration_seconds": float(durations[index - 1]),
+            "generator": "uploaded_image + FFmpeg",
+            "crop_policy": "fit_and_pad_then_gentle_motion",
+        })
+
+        print(f"[Video Agent] Scene {index}/6 ready: {video_path}")
+
+    if len(generated) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Uploaded-image pipeline created {len(generated)} scenes instead of {SCENE_COUNT}."
+        )
+
+    manifest_path = output_dir / "scene_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "mode": "uploaded_images",
+                "topic": _get_topic(story_plan),
+                "scene_count": SCENE_COUNT,
+                "scenes": manifest,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    print("\n" + "=" * 70)
+    print("[Video Agent] Six uploaded-image scene videos created successfully.")
+    print(f"[Video Agent] Scene manifest: {manifest_path}")
+    print("=" * 70)
+
+    return generated
+
+# ============================================================
+# UPLOADED SCENE ASSETS
+# ============================================================
+
+def generate_uploaded_scene_assets(
+    story_plan: Any,
+    source_images: Sequence[Any],
+    output_dir: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+    voice_package: Any = None,
+) -> List[Path]:
+    """
+    Convert six user-uploaded scene images into six MP4 scene files.
+
+    This function exists for compatibility with views.video_creator.
+
+    The uploaded images are NOT regenerated and are NOT sent to Pexels.
+    Each image becomes a short MP4 with FFmpeg camera motion, using the
+    real Voice Agent scene durations when available.
+
+    Exactly six source images are required.
+    """
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if not isinstance(source_images, (list, tuple)):
+        raise RuntimeError(
+            "Uploaded scene assets must be provided as a list of six images."
+        )
+
+    if len(source_images) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Exactly {SCENE_COUNT} uploaded scene images are required. "
+            f"Received: {len(source_images)}."
+        )
+
+    scenes = _get_scenes(story_plan)
+
+    if len(scenes) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Story Planner must provide exactly {SCENE_COUNT} scenes. "
+            f"Received: {len(scenes)}."
+        )
+
+    # --------------------------------------------------------
+    # Determine narration timing
+    # --------------------------------------------------------
+
+    if voice_package is None:
+        try:
+            import streamlit as st
+
+            voice_package = (
+                st.session_state.get("voice_package")
+                or st.session_state.get("voice")
+            )
+        except Exception:
+            voice_package = None
+
+    try:
+        if voice_package:
+            durations = _scene_durations(
+                voice_package,
+                SCENE_COUNT,
+            )
+        else:
+            durations = [5.0] * SCENE_COUNT
+    except Exception:
+        durations = [5.0] * SCENE_COUNT
+
+    # --------------------------------------------------------
+    # Prepare directories
+    # --------------------------------------------------------
+
+    image_dir = output_dir / "uploaded_images"
+    image_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    _clear_generated_scenes(output_dir)
+
+    generated: List[Path] = []
+    manifest: List[Dict[str, Any]] = []
+
+    # --------------------------------------------------------
+    # Process six uploaded images
+    # --------------------------------------------------------
+
+    for index, source in enumerate(
+        source_images,
+        start=1,
+    ):
+        source_path = Path(str(source))
+
+        if not source_path.exists():
+            raise RuntimeError(
+                f"Uploaded scene image {index} was not found:\n"
+                f"{source_path}"
+            )
+
+        image_path = (
+            image_dir
+            / f"scene_{index:02d}.jpg"
+        )
+
+        video_path = (
+            output_dir
+            / f"scene_{index:02d}.mp4"
+        )
+
+        print("\n" + "=" * 70)
+        print(
+            f"[Video Agent] UPLOADED SCENE "
+            f"{index}/{SCENE_COUNT}"
+        )
+        print(
+            f"[Video Agent] Source image: "
+            f"{source_path}"
+        )
+
+        # ----------------------------------------------------
+        # Normalize uploaded image to the same JPEG format
+        # used by generated character images.
+        # ----------------------------------------------------
+
+        if Image is None:
+            raise RuntimeError(
+                "Pillow is required for uploaded scene images. "
+                "Run: pip install Pillow"
+            )
+
+        try:
+            with Image.open(source_path) as image:
+                image = image.convert("RGB")
+
+                # Fit into portrait canvas while preserving
+                # the complete image as much as possible.
+                target_ratio = (
+                    CHARACTER_IMAGE_WIDTH
+                    / CHARACTER_IMAGE_HEIGHT
+                )
+
+                image_ratio = (
+                    image.width
+                    / image.height
+                    if image.height
+                    else target_ratio
+                )
+
+                if image_ratio > target_ratio:
+                    # Wider image: crop left/right.
+                    new_width = int(
+                        image.height
+                        * target_ratio
+                    )
+
+                    left = max(
+                        0,
+                        (image.width - new_width)
+                        // 2,
+                    )
+
+                    image = image.crop(
+                        (
+                            left,
+                            0,
+                            left + new_width,
+                            image.height,
+                        )
+                    )
+
+                elif image_ratio < target_ratio:
+                    # Taller image: crop top/bottom.
+                    new_height = int(
+                        image.width
+                        / target_ratio
+                    )
+
+                    top = max(
+                        0,
+                        (image.height - new_height)
+                        // 2,
+                    )
+
+                    image = image.crop(
+                        (
+                            0,
+                            top,
+                            image.width,
+                            top + new_height,
+                        )
+                    )
+
+                image = image.resize(
+                    (
+                        CHARACTER_IMAGE_WIDTH,
+                        CHARACTER_IMAGE_HEIGHT,
+                    ),
+                    Image.Resampling.LANCZOS,
+                )
+
+                image.save(
+                    image_path,
+                    "JPEG",
+                    quality=90,
+                    optimize=True,
+                )
+
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not process uploaded scene "
+                f"{index}: {source_path}\n{exc}"
+            ) from exc
+
+        # ----------------------------------------------------
+        # Turn image into MP4 with scene-specific motion.
+        # ----------------------------------------------------
+
+        print(
+            "[Video Agent] Applying FFmpeg motion..."
+        )
+
+        _animate_character_image(
+            image_path,
+            video_path,
+            durations[index - 1],
+            width,
+            height,
+            fps,
+            index - 1,
+        )
+
+        generated.append(video_path)
+
+        manifest.append(
+            {
+                "scene": index,
+                "title": _get_scene_title(
+                    scenes[index - 1]
+                ),
+                "narration": _get_scene_narration(
+                    scenes[index - 1]
+                ),
+                "source_image": str(
+                    source_path.resolve()
+                ),
+                "normalized_image": str(
+                    image_path.resolve()
+                ),
+                "video_path": str(
+                    video_path.resolve()
+                ),
+                "duration_seconds": durations[
+                    index - 1
+                ],
+                "generator": "uploaded_image + FFmpeg",
+            }
+        )
+
+        print(
+            f"[Video Agent] Scene {index}/{SCENE_COUNT} ready:"
+        )
+        print(
+            f"    {video_path}"
+        )
+
+    # --------------------------------------------------------
+    # Final validation
+    # --------------------------------------------------------
+
+    if len(generated) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Video Agent failed to create exactly "
+            f"{SCENE_COUNT} uploaded scenes. "
+            f"Created {len(generated)}."
+        )
+
+    manifest_path = (
+        output_dir
+        / "uploaded_scene_manifest.json"
+    )
+
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "mode": "uploaded_scene_images",
+                "topic": _get_topic(story_plan),
+                "scene_count": SCENE_COUNT,
+                "scenes": manifest,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    print("\n" + "=" * 70)
+    print(
+        "[Video Agent] Six uploaded scene videos "
+        "created successfully."
+    )
+    print(
+        f"[Video Agent] Manifest: {manifest_path}"
+    )
+    print("=" * 70)
+
+    return generated
+
+# ============================================================
+# NARRATION TIMELINE
+# ============================================================
+
+def _extract_audio_path(
+    voice_package: Any,
+) -> Optional[Path]:
+
+    if not isinstance(
+        voice_package,
+        dict,
+    ):
+        return None
+
+    keys = [
+        "combined_audio",
+        "full_narration_path",
+        "combined_path",
+        "full_audio_path",
+        "audio_path",
+        "audio_file",
+    ]
+
+    for key in keys:
+
+        value = voice_package.get(
+            key
+        )
+
+        if value:
+
+            path = Path(
+                str(value)
+            )
+
+            if path.exists():
+                return path
+
+    for parent_key in (
+        "audio",
+        "full_narration",
+    ):
+
+        nested = voice_package.get(
+            parent_key
+        )
+
+        if isinstance(
+            nested,
+            dict,
+        ):
+
+            for key in (
+                "path",
+                "file",
+                "audio_path",
+            ):
+
+                value = nested.get(
+                    key
+                )
+
+                if value:
+
+                    path = Path(
+                        str(value)
+                    )
+
+                    if path.exists():
+                        return path
+
+    fallback = (
+        Path("outputs")
+        / "voice"
+        / "full_narration.wav"
+    )
+
+    if fallback.exists():
+        return fallback
+
+    return None
+
+
+def _audio_duration(
+    audio_path: Path,
+) -> float:
+
+    ffprobe = _find_ffprobe()
+
+    if not ffprobe:
+        return 0.0
+
+    try:
+
+        result = _run_command(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default="
+                "noprint_wrappers=1:"
+                "nokey=1",
+                str(audio_path),
+            ],
+            timeout=30,
+        )
+
+        return max(
+            0.0,
+            float(
+                result.stdout.strip()
+            ),
+        )
+
+    except Exception:
+
+        return 0.0
+
+
+def _scene_durations(
+    voice_package: Any,
+    count: int = SCENE_COUNT,
+) -> List[float]:
+
+    if not isinstance(
+        voice_package,
+        dict,
+    ):
+        raise ValueError(
+            "Voice package is missing."
+        )
+
+    values: List[float] = []
+
+    scenes = voice_package.get(
+        "scenes"
+    )
+
+    if isinstance(
+        scenes,
+        list,
+    ):
+
+        for scene in scenes[:count]:
+
+            value = _dict_get(
+                scene,
+                "duration_seconds",
+                "duration",
+                "seconds",
+            )
+
+            try:
+                number = float(
+                    value or 0
+                )
+
+            except (
+                TypeError,
+                ValueError,
+            ):
+                number = 0.0
+
+            values.append(
+                number
+            )
+
+    audio_path = _extract_audio_path(
+        voice_package
+    )
+
+    total = 0.0
+
+    if audio_path:
+        total = _audio_duration(
+            audio_path
+        )
+
+    if (
+        len(values) == count
+        and all(
+            x > 0
+            for x in values
+        )
+    ):
+
+        existing_total = sum(
+            values
+        )
+
+        if (
+            total > 0
+            and existing_total > 0
+        ):
+
+            scale = (
+                total
+                / existing_total
+            )
+
+            return [
+                x * scale
+                for x in values
+            ]
+
+        return values
+
+    if total <= 0:
+
+        raise ValueError(
+            "Could not determine the "
+            "narration duration."
+        )
+
+    each = (
+        total
+        / count
+    )
+
+    return [
+        each
+        for _ in range(count)
+    ]
+
+
+# ============================================================
+# VIDEO NORMALIZATION
+# ============================================================
+
+def _probe_video(
+    path: Path,
+) -> Tuple[int, int, float]:
+
+    ffprobe = _find_ffprobe()
+
+    if not ffprobe:
+
+        return (
+            0,
+            0,
+            0.0,
+        )
+
+    try:
+
+        result = _run_command(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            timeout=30,
+        )
+
+        data = json.loads(
+            result.stdout
+        )
+
+        streams = data.get(
+            "streams",
+            [],
+        )
+
+        width = 0
+        height = 0
+
+        if streams:
+
+            width = int(
+                streams[0].get(
+                    "width",
+                    0,
+                )
+                or 0
+            )
+
+            height = int(
+                streams[0].get(
+                    "height",
+                    0,
+                )
+                or 0
+            )
+
+        duration = float(
+            data.get(
+                "format",
+                {},
+            ).get(
+                "duration",
+                0,
+            )
+            or 0
+        )
+
+        return (
+            width,
+            height,
+            duration,
+        )
+
+    except Exception:
+
+        return (
+            0,
+            0,
+            0.0,
+        )
+
+
+def _normalize_scene(
+    input_path: Path,
+    output_path: Path,
+    duration: float,
+    scene_index: int,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+) -> Path:
+
+    ffmpeg = _find_ffmpeg()
+
+    output_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    duration = max(
+        0.5,
+        float(duration),
+    )
+
+    # ------------------------------------------------------------
+    # IMPORTANT:
+    #
+    # Do not use:
+    #
+    #   sin(on/214*PI)
+    #
+    # The previous FFmpeg command failed because FFmpeg's crop
+    # expression parser did not accept that expression.
+    #
+    # This version uses frame number "n" and a numeric PI value.
+    # ------------------------------------------------------------
+
+    frames = max(
+        fps,
+        int(
+            math.ceil(
+                duration * fps
+            )
+        ),
+    )
+
+    ratio = (
+        width
+        / height
+    )
+
+    movement = (
+        scene_index
+        % 4
+    )
+
+    if movement == 0:
+
+        crop_x = (
+            f"'(iw-{width})/2 + "
+            f"({width}*0.06)*"
+            f"sin(3.141592653589793*n/{frames})'"
+        )
+
+        crop_y = (
+            f"'(ih-{height})/2'"
+        )
+
+    elif movement == 1:
+
+        crop_x = (
+            f"'(iw-{width})/2 - "
+            f"({width}*0.06)*"
+            f"sin(3.141592653589793*n/{frames})'"
+        )
+
+        crop_y = (
+            f"'(ih-{height})/2'"
+        )
+
+    elif movement == 2:
+
+        crop_x = (
+            f"'(iw-{width})/2'"
+        )
+
+        crop_y = (
+            f"'(ih-{height})/2 + "
+            f"({height}*0.04)*"
+            f"sin(3.141592653589793*n/{frames})'"
+        )
+
+    else:
+
+        crop_x = (
+            f"'(iw-{width})/2'"
+        )
+
+        crop_y = (
+            f"'(ih-{height})/2 - "
+            f"({height}*0.04)*"
+            f"sin(3.141592653589793*n/{frames})'"
+        )
+
+    filter_complex = (
+
+        f"scale="
+        f"w='if(gt(a,{ratio}),-1,{width})':"
+        f"h='if(gt(a,{ratio}),{height},-1)',"
+
+        f"scale="
+        f"'max(iw,{width})':"
+        f"'max(ih,{height})',"
+
+        f"crop="
+        f"{width}:{height}:"
+        f"x={crop_x}:"
+        f"y={crop_y},"
+
+        "setsar=1,"
+        f"fps={fps},"
+        "format=yuv420p"
+    )
+
+    command = [
+        ffmpeg,
+
+        "-y",
+
+        "-i",
+        str(input_path),
+
+        "-t",
+        f"{duration:.3f}",
+
+        "-vf",
+        filter_complex,
+
+        "-an",
+
+        "-c:v",
+        "libx264",
+
+        "-preset",
+        "medium",
+
+        "-crf",
+        "20",
+
+        "-pix_fmt",
+        "yuv420p",
+
+        "-r",
+        str(fps),
+
+        "-movflags",
+        "+faststart",
+
+        str(output_path),
+    ]
+
+    _run_command(
+        command,
+        timeout=max(
+            180,
+            int(duration * 20),
+        ),
+    )
+
+    if not output_path.exists():
+
+        raise RuntimeError(
+            "FFmpeg did not create "
+            f"{output_path}"
+        )
+
+    if output_path.stat().st_size < 10000:
+
+        raise RuntimeError(
+            "Generated scene is too small: "
+            f"{output_path}"
+        )
+
+    return output_path
+
+
+# ============================================================
+# CONCATENATION
+# ============================================================
+
+def _create_concat_file(
+    scene_paths: Sequence[Path],
+    concat_path: Path,
+) -> Path:
+
+    lines = []
+
+    for path in scene_paths:
+
+        resolved = (
+            path.resolve()
+        )
+
+        value = str(
+            resolved
+        ).replace(
+            "\\",
+            "/",
+        )
+
+        value = value.replace(
+            "'",
+            "'\\''",
+        )
+
+        lines.append(
+            f"file '{value}'"
+        )
+
+    concat_path.write_text(
+        "\n".join(lines),
+        encoding="utf-8",
+    )
+
+    return concat_path
+
+
+def _concat_scenes(
+    scene_paths: Sequence[Path],
+    output_path: Path,
+) -> Path:
+
+    ffmpeg = _find_ffmpeg()
+
+    concat_file = (
+        output_path.parent
+        / "concat_scenes.txt"
+    )
+
+    _create_concat_file(
+        scene_paths,
+        concat_file,
+    )
+
+    command = [
+        ffmpeg,
+
+        "-y",
+
+        "-f",
+        "concat",
+
+        "-safe",
+        "0",
+
+        "-i",
+        str(concat_file),
+
+        "-c",
+        "copy",
+
+        str(output_path),
+    ]
+
+    _run_command(
+        command,
+        timeout=300,
+    )
+
+    if not output_path.exists():
+
+        raise RuntimeError(
+            "FFmpeg did not create "
+            "the combined six-scene video."
+        )
+
+    return output_path
+
+
+# ============================================================
+# ADD NARRATION
+# ============================================================
+
+def _add_narration(
+    video_path: Path,
+    audio_path: Path,
+    output_path: Path,
+) -> Path:
+
+    ffmpeg = _find_ffmpeg()
+
+    command = [
+        ffmpeg,
+
+        "-y",
+
+        "-i",
+        str(video_path),
+
+        "-i",
+        str(audio_path),
+
+        "-map",
+        "0:v:0",
+
+        "-map",
+        "1:a:0",
+
+        "-c:v",
+        "copy",
+
+        "-c:a",
+        "aac",
+
+        "-b:a",
+        "192k",
+
+        "-shortest",
+
+        "-movflags",
+        "+faststart",
+
+        str(output_path),
+    ]
+
+    _run_command(
+        command,
+        timeout=300,
+    )
+
+    if not output_path.exists():
+
+        raise RuntimeError(
+            "Final video with narration "
+            "was not created."
+        )
+
+    return output_path
+
+
+# ============================================================
+# BUILD VIDEO
+# ============================================================
+
+def build_video(
+    voice_package: Dict[str, Any],
+    visual_paths: Sequence[str | Path],
+    output_path: str | Path | None = None,
+    *,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+    transition: float = 0.0,
+) -> Dict[str, Any]:
+
+    del transition
+
+    audio_path = _extract_audio_path(
+        voice_package
+    )
+
+    if not audio_path:
+
+        raise FileNotFoundError(
+            "Combined narration audio was not found.\n"
+            "Generate the Voice package first."
+        )
+
+    paths = [
+        Path(p)
+        for p in visual_paths
+    ]
+
+    if len(paths) != SCENE_COUNT:
+
+        raise ValueError(
+            "Video Creator requires exactly "
+            f"{SCENE_COUNT} scene visuals; "
+            f"received {len(paths)}."
+        )
+
+    for index, path in enumerate(
+        paths,
+        start=1,
+    ):
+
+        if not path.exists():
+
+            raise FileNotFoundError(
+                f"Scene {index} does not exist:\n"
+                f"{path}"
+            )
+
+    durations = _scene_durations(
+        voice_package,
+        SCENE_COUNT,
+    )
+
+    output = Path(
+        output_path
+        or (
+            DEFAULT_OUTPUT_DIR
+            / "final_video.mp4"
+        )
+    )
+
+    output.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    work_dir = (
+        output.parent
+        / "build"
+    )
+
+    work_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    # Remove old normalized files.
+    for path in work_dir.glob(
+        "normalized_scene_*.mp4"
+    ):
+
+        try:
+            path.unlink()
+
+        except OSError:
+            pass
+
+    normalized_paths = []
+
+    # ------------------------------------------------------------
+    # Normalize every scene separately.
+    # ------------------------------------------------------------
+
+    for index, (
+        path,
+        duration,
+    ) in enumerate(
+        zip(
+            paths,
+            durations,
+        ),
+        start=1,
+    ):
+
+        print(
+            f"[Video Agent] "
+            f"Preparing scene {index}/6 "
+            f"({duration:.2f}s)"
+        )
+
+        normalized = (
+            work_dir
+            / f"normalized_scene_{index:02d}.mp4"
+        )
+
+        _normalize_scene(
+            input_path=path,
+            output_path=normalized,
+            duration=duration,
+            scene_index=index - 1,
+            width=width,
+            height=height,
+            fps=fps,
+        )
+
+        normalized_paths.append(
+            normalized
+        )
+
+    if len(normalized_paths) != 6:
+
+        raise RuntimeError(
+            "Exactly six normalized scenes "
+            "were required."
+        )
+
+    # ------------------------------------------------------------
+    # Combine six scenes.
+    # ------------------------------------------------------------
+
+    silent_video = (
+        work_dir
+        / "six_scene_video.mp4"
+    )
+
+    _concat_scenes(
+        normalized_paths,
+        silent_video,
+    )
+
+    # ------------------------------------------------------------
+    # Add narration.
+    # ------------------------------------------------------------
+
+    _add_narration(
+        silent_video,
+        audio_path,
+        output,
+    )
+
+    # ------------------------------------------------------------
+    # Probe final duration.
+    # ------------------------------------------------------------
+
+    _, _, duration = _probe_video(
+        output
+    )
+
+    package = {
+        "path": str(
+            output.resolve()
+        ),
+
+        "duration_seconds": round(
+            duration,
+            3,
+        ),
+
+        "scene_durations": [
+            round(
+                x,
+                3,
+            )
+            for x in durations
+        ],
+
+        "scene_count": 6,
+
+        "width": width,
+
+        "height": height,
+
+        "fps": fps,
+
+        "visuals": [
+            str(
+                p.resolve()
+            )
+            for p in paths
+        ],
+
+        "scene_files": [
+            {
+                "scene": index,
+                "path": str(p.resolve()),
+                "download_name": f"scene_{index:02d}.mp4",
+            }
+            for index, p in enumerate(paths, start=1)
+        ],
+
+        "normalized_scenes": [
+            str(
+                p.resolve()
+            )
+            for p in normalized_paths
+        ],
+
+        "scene_manifest": str(
+            (paths[0].parent / "scene_manifest.json").resolve()
+        ) if (paths and (paths[0].parent / "scene_manifest.json").exists()) else "",
+
+        "audio_path": str(
+            audio_path.resolve()
+        ),
+
+        "visual_mode":
+            "ai_horde_character_story"
+            if any("character_images" in str(p).replace("\\", "/") for p in paths)
+            else "pexels_scene_specific",
+    }
+
+    return package
+
+# ============================================================
+# UPLOADED IMAGE SCENE GENERATION
+# ============================================================
+
+def generate_uploaded_scene_assets(
+    story_plan: Any,
+    source_images: Sequence[str | Path],
+    output_dir: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+    voice_package: Optional[Dict[str, Any]] = None,
+) -> List[Path]:
+    """
+    Convert six user-uploaded scene images into six scene videos.
+
+    This function exists for compatibility with views.video_creator.
+
+    Uploaded images are NOT searched on Pexels and are NOT replaced with
+    generated images. Each uploaded image becomes its own scene video.
+
+    The scene duration follows the Voice Agent narration timeline when
+    available. FFmpeg adds a gentle Ken-Burns-style motion so the final
+    video is not six completely static images.
+    """
+
+    del story_plan
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    images = [
+        Path(image)
+        for image in source_images
+    ]
+
+    if len(images) != SCENE_COUNT:
+        raise ValueError(
+            "Uploaded Image mode requires exactly "
+            f"{SCENE_COUNT} images; received {len(images)}."
+        )
+
+    for index, image_path in enumerate(images, start=1):
+        if not image_path.exists():
+            raise FileNotFoundError(
+                f"Uploaded scene image {index} does not exist:\n"
+                f"{image_path}"
+            )
+
+    # ------------------------------------------------------------
+    # Get narration durations.
+    # ------------------------------------------------------------
+
+    if voice_package:
+        durations = _scene_durations(
+            voice_package,
+            SCENE_COUNT,
+        )
+    else:
+        # Safe fallback: six equal scenes.
+        durations = [10.0] * SCENE_COUNT
+
+    if len(durations) != SCENE_COUNT:
+        durations = [10.0] * SCENE_COUNT
+
+    # ------------------------------------------------------------
+    # Clean previous uploaded scenes.
+    # ------------------------------------------------------------
+
+    for pattern in (
+        "scene_*.mp4",
+        "uploaded_scene_*.mp4",
+    ):
+        for old_path in output_dir.glob(pattern):
+            try:
+                old_path.unlink()
+            except OSError:
+                pass
+
+    generated: List[Path] = []
+
+    print()
+    print("=" * 70)
+    print("[Video Agent] UPLOADED IMAGE MODE")
+    print(f"[Video Agent] Processing {SCENE_COUNT} uploaded images")
+    print("=" * 70)
+
+    # ------------------------------------------------------------
+    # Convert each image to a moving MP4 scene.
+    # ------------------------------------------------------------
+
+    for index, (image_path, duration) in enumerate(
+        zip(images, durations),
+        start=1,
+    ):
+        output_path = (
+            output_dir
+            / f"scene_{index:02d}.mp4"
+        )
+
+        print(
+            f"[Video Agent] Uploaded scene "
+            f"{index}/{SCENE_COUNT}: {image_path.name}"
+        )
+
+        # Slightly different motion per scene.
+        movement = (index - 1) % 4
+
+        # Image dimensions are allowed to vary. FFmpeg first scales the
+        # image so that the complete 9:16 frame can be cropped without
+        # stretching the artwork.
+        ratio = width / height
+
+        if movement == 0:
+            zoom_expr = (
+                "1.0+0.06*(on/"
+                f"max(1,{int(duration * fps)})"
+                ")"
+            )
+            x_expr = "iw/2-(iw/zoom/2)"
+            y_expr = "ih/2-(ih/zoom/2)"
+
+        elif movement == 1:
+            zoom_expr = (
+                "1.06-0.06*(on/"
+                f"max(1,{int(duration * fps)})"
+                ")"
+            )
+            x_expr = "iw/2-(iw/zoom/2)"
+            y_expr = "ih/2-(ih/zoom/2)"
+
+        elif movement == 2:
+            zoom_expr = "1.05"
+            x_expr = (
+                "(iw-iw/zoom)/2"
+                "+(iw-iw/zoom)*0.20"
+                "*sin(3.141592653589793*on/"
+                f"max(1,{int(duration * fps)})"
+                ")"
+            )
+            y_expr = "ih/2-(ih/zoom/2)"
+
+        else:
+            zoom_expr = "1.05"
+            x_expr = "iw/2-(iw/zoom/2)"
+            y_expr = (
+                "(ih-ih/zoom)/2"
+                "+(ih-ih/zoom)*0.12"
+                "*sin(3.141592653589793*on/"
+                f"max(1,{int(duration * fps)})"
+                ")"
+            )
+
+        total_frames = max(
+            fps,
+            int(math.ceil(float(duration) * fps)),
+        )
+
+        filter_graph = (
+            f"scale="
+            f"w='if(gt(a,{ratio}),-1,{width})':"
+            f"h='if(gt(a,{ratio}),{height},-1)',"
+            f"scale='max(iw,{width})':'max(ih,{height})',"
+            f"zoompan="
+            f"z='{zoom_expr}':"
+            f"x='{x_expr}':"
+            f"y='{y_expr}':"
+            f"d=1:"
+            f"s={width}x{height}:"
+            f"fps={fps},"
+            "setsar=1,"
+            "format=yuv420p"
+        )
+
+        command = [
+            _find_ffmpeg(),
+            "-y",
+
+            "-loop",
+            "1",
+
+            "-i",
+            str(image_path),
+
+            "-t",
+            f"{float(duration):.3f}",
+
+            "-vf",
+            filter_graph,
+
+            "-an",
+
+            "-c:v",
+            "libx264",
+
+            "-preset",
+            "medium",
+
+            "-crf",
+            "20",
+
+            "-pix_fmt",
+            "yuv420p",
+
+            "-r",
+            str(fps),
+
+            "-movflags",
+            "+faststart",
+
+            str(output_path),
+        ]
+
+        _run_command(
+            command,
+            timeout=max(
+                180,
+                int(float(duration) * 30),
+            ),
+        )
+
+        if not output_path.exists():
+            raise RuntimeError(
+                f"FFmpeg did not create uploaded scene {index}: "
+                f"{output_path}"
+            )
+
+        if output_path.stat().st_size < 10000:
+            raise RuntimeError(
+                f"Uploaded scene {index} is unexpectedly small: "
+                f"{output_path}"
+            )
+
+        generated.append(output_path)
+
+        print(
+            f"[Video Agent] Scene {index}/{SCENE_COUNT} ready: "
+            f"{output_path}"
+        )
+
+    # ------------------------------------------------------------
+    # Manifest
+    # ------------------------------------------------------------
+
+    manifest_path = (
+        output_dir
+        / "scene_manifest.json"
+    )
+
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "mode": "uploaded_images",
+                "topic": _get_topic(story_plan),
+                "scene_count": SCENE_COUNT,
+                "generator": "Uploaded Images + FFmpeg Motion",
+                "scenes": [
+                    {
+                        "scene": index,
+                        "source_image": str(
+                            image.resolve()
+                        ),
+                        "output_video": str(
+                            path.resolve()
+                        ),
+                        "duration": round(
+                            float(durations[index - 1]),
+                            3,
+                        ),
+                    }
+                    for index, (image, path) in enumerate(
+                        zip(images, generated),
+                        start=1,
+                    )
+                ],
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    print("=" * 70)
+    print(
+        "[Video Agent] Six uploaded-image scene videos created."
+    )
+    print(
+        f"[Video Agent] Manifest: {manifest_path}"
+    )
+    print("=" * 70)
+
+    return generated
+
+# ============================================================
+# COMPATIBILITY WRAPPER
+# ============================================================
+
+def build_video_package(
+    voice_package: Dict[str, Any],
+    visual_paths: Sequence[str | Path],
+    output_path: str | Path | None = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+
+    return build_video(
+        voice_package,
+        visual_paths,
+        output_path,
+        **kwargs,
+    )
+
+
+# ============================================================
+# FORMAT RESULT
+# ============================================================
+
+def format_video_package(
+    package: Dict[str, Any],
+) -> str:
+
+    if not isinstance(
+        package,
+        dict,
+    ):
+        return "No video package generated."
+
+    duration = float(
+        package.get(
+            "duration_seconds",
+            0,
+        )
+        or 0
+    )
+
+    lines = [
+        "Video created successfully.",
+        "",
+        f"Path: {package.get('path', '')}",
+        f"Scenes: {package.get('scene_count', 6)}",
+        (
+            "Resolution: "
+            f"{package.get('width', DEFAULT_WIDTH)}x"
+            f"{package.get('height', DEFAULT_HEIGHT)}"
+        ),
+        f"FPS: {package.get('fps', DEFAULT_FPS)}",
+        f"Duration: {duration:.2f}s",
+        (
+            "Generator: "
+            + (
+                "AI Horde Character Story + FFmpeg"
+                if package.get("visual_mode") == "ai_horde_character_story"
+                else "FFmpeg + Pexels Scene-Specific Search"
+            )
+        ),
+        "",
+        "Scene files:",
+    ]
+
+    scene_paths = package.get(
+        "normalized_scenes"
+    )
+
+    if not isinstance(
+        scene_paths,
+        list,
+    ):
+        scene_paths = package.get(
+            "visuals",
+            [],
+        )
+
+    for index, path in enumerate(
+        scene_paths,
+        start=1,
+    ):
+
+        lines.append(
+            f"Scene {index}: {path}"
+        )
+
+    manifest = package.get("scene_manifest")
+    if manifest:
+        lines.extend([
+            "",
+            f"Scene manifest: {manifest}",
+        ])
+
+    return "\n".join(
+        lines
+    )
+
+def generate_uploaded_scene_assets(
+    story_plan: Any,
+    source_images: List[Path],
+    output_dir: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+    voice_package: Any = None,
+) -> List[Path]:
+    """
+    Convert six uploaded scene images into six MP4 scene videos.
+
+    This function is required by views.video_creator.
+    It keeps the uploaded image as the visual source and creates
+    an MP4 using FFmpeg.
+    """
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if not source_images:
+        raise ValueError("No uploaded scene images were provided.")
+
+    if len(source_images) != SCENE_COUNT:
+        raise ValueError(
+            f"Expected exactly {SCENE_COUNT} uploaded scene images, "
+            f"but received {len(source_images)}."
+        )
+
+    # Clean previous uploaded scene videos.
+    for old_file in output_dir.glob("scene_*.mp4"):
+        try:
+            old_file.unlink()
+        except OSError:
+            pass
+
+    # Determine scene durations from the current voice/script.
+    try:
+        durations = _scene_durations(
+            story_plan,
+            voice_package=voice_package,
+        )
+    except Exception:
+        durations = [10.0] * SCENE_COUNT
+
+    ffmpeg = _find_ffmpeg()
+    generated: List[Path] = []
+
+    for index, image_path in enumerate(source_images):
+        scene_number = index + 1
+        image_path = Path(image_path)
+
+        if not image_path.exists():
+            raise FileNotFoundError(
+                f"Uploaded scene image not found: {image_path}"
+            )
+
+        output_path = output_dir / f"scene_{scene_number:02d}.mp4"
+
+        if index < len(durations):
+            duration = float(durations[index])
+        else:
+            duration = 10.0
+
+        duration = max(duration, 1.0)
+
+        print(
+            f"[Video Agent] Uploaded scene "
+            f"{scene_number}/{SCENE_COUNT}: {image_path.name}"
+        )
+
+        vf = (
+            f"scale={int(width)}:{int(height}:"
+            f"force_original_aspect_ratio=decrease,"
+            f"pad={int(width)}:{int(height)}:(ow-iw)/2:(oh-ih)/2,"
+            "setsar=1"
+        )
+
+        command = [
+            ffmpeg,
+            "-y",
+            "-loop",
+            "1",
+            "-i",
+            str(image_path),
+            "-t",
+            str(duration),
+            "-vf",
+            vf,
+            "-r",
+            str(int(fps)),
+            "-an",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+
+        _run_command(command)
+
+        if not output_path.exists():
+            raise RuntimeError(
+                f"FFmpeg did not create scene video: {output_path}"
+            )
+
+        generated.append(output_path)
+
+    return generated
+    
+# ============================================================
+# DIRECT TEST
+# ============================================================
+
+if __name__ == "__main__":
+
+    print(
+        "=========================================="
+    )
+
+    print(
+        "YouTube Creator Video Agent"
+    )
+
+    print(
+        "=========================================="
+    )
+
+    print(
+        "FFmpeg:",
+        _find_ffmpeg(),
+    )
+
+    ffprobe = _find_ffprobe()
+
+    print(
+        "FFprobe:",
+        ffprobe or "NOT FOUND",
+    )
+
+    print(
+        "Pexels API key:",
+        "SET"
+        if _env_value(
+            "PEXELS_API_KEY"
+        )
+        else "NOT SET",
+    )
+
+    print(
+        "Output directory:",
+        DEFAULT_OUTPUT_DIR.resolve(),
+    )
+
+    print(
+        "Scene count:",
+        SCENE_COUNT,
+    )
+
+    print(
+        "Resolution:",
+        f"{DEFAULT_WIDTH}x{DEFAULT_HEIGHT}",
+    )
+
+    print(
+        "FPS:",
+        DEFAULT_FPS,
+    )
+
+    print()
+    print(
+        "Video Agent is ready."
+    )
+
+# ============================================================
+# UPLOADED SCENE ASSETS
+# ============================================================
+
+def generate_uploaded_scene_assets(
+    story_plan: Any,
+    source_images: List[Path],
+    output_dir: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+    voice_package: Any = None,
+) -> List[Path]:
+    """
+    Convert uploaded scene images into MP4 scene videos.
+
+    The uploaded images are used as the visual source for each
+    scene. FFmpeg creates a video from each image so the normal
+    video pipeline can continue processing the six scenes.
+    """
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if not source_images:
+        raise ValueError(
+            "No uploaded scene images were provided."
+        )
+
+    if len(source_images) != SCENE_COUNT:
+        raise ValueError(
+            f"Expected exactly {SCENE_COUNT} uploaded scene images, "
+            f"but received {len(source_images)}."
+        )
+
+    # Remove old uploaded scene videos.
+    for old_file in output_dir.glob("scene_*.mp4"):
+        try:
+            old_file.unlink()
+        except OSError:
+            pass
+
+    # Try to use the narration/voice timing.
+    try:
+        durations = _scene_durations(
+            story_plan,
+            voice_package=voice_package,
+        )
+    except Exception:
+        durations = [10.0] * SCENE_COUNT
+
+    ffmpeg = _find_ffmpeg()
+    generated: List[Path] = []
+
+    for index, image_path in enumerate(source_images):
+
+        scene_number = index + 1
+        image_path = Path(image_path)
+
+        if not image_path.exists():
+            raise FileNotFoundError(
+                f"Uploaded scene image not found: {image_path}"
+            )
+
+        output_path = (
+            output_dir /
+            f"scene_{scene_number:02d}.mp4"
+        )
+
+        if index < len(durations):
+            try:
+                duration = float(durations[index])
+            except (TypeError, ValueError):
+                duration = 10.0
+        else:
+            duration = 10.0
+
+        duration = max(duration, 1.0)
+
+        print(
+            f"[Video Agent] Creating uploaded scene "
+            f"{scene_number}/{SCENE_COUNT}: "
+            f"{image_path.name}"
+        )
+
+        vf = (
+            f"scale={int(width)}:{int(height)}:"
+            "force_original_aspect_ratio=decrease,"
+            f"pad={int(width)}:{int(height)}:"
+            "(ow-iw)/2:(oh-ih)/2,"
+            "setsar=1"
+        )
+
+        command = [
+            ffmpeg,
+            "-y",
+            "-loop",
+            "1",
+            "-i",
+            str(image_path),
+            "-t",
+            str(duration),
+            "-vf",
+            vf,
+            "-r",
+            str(int(fps)),
+            "-an",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+
+        _run_command(command)
+
+        if not output_path.exists():
+            raise RuntimeError(
+                "FFmpeg did not create the uploaded "
+                f"scene video: {output_path}"
+            )
+
+        generated.append(output_path)
+
+    print(
+        f"[Video Agent] Generated "
+        f"{len(generated)}/{SCENE_COUNT} uploaded scene videos."
+    )
+
+    return generated
+# ============================================================
+# UPLOADED SCENE ASSETS
+# ============================================================
+
+def generate_uploaded_scene_assets(
+    story_plan,
+    source_images,
+    output_dir,
+    width=DEFAULT_WIDTH,
+    height=DEFAULT_HEIGHT,
+    fps=DEFAULT_FPS,
+    voice_package=None,
+):
+    """
+    Convert uploaded scene images into six MP4 scene clips.
+
+    Used by views.video_creator.py for uploaded-image mode.
+    """
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    source_images = [
+        Path(image)
+        for image in source_images
+    ]
+
+    if len(source_images) != SCENE_COUNT:
+        raise RuntimeError(
+            f"Expected {SCENE_COUNT} uploaded images, "
+            f"received {len(source_images)}."
+        )
+
+    # Determine scene durations from the voice package.
+    try:
+        durations = _scene_durations(
+            voice_package,
+            SCENE_COUNT,
+        )
+    except Exception:
+        durations = [5.0] * SCENE_COUNT
+
+    if not isinstance(durations, list):
+        durations = [5.0] * SCENE_COUNT
+
+    if len(durations) != SCENE_COUNT:
+        durations = [5.0] * SCENE_COUNT
+
+    # Remove previous uploaded scene videos.
+    for old_file in output_dir.glob("scene_*.mp4"):
+        try:
+            old_file.unlink()
+        except OSError:
+            pass
+
+    generated = []
+
+    print("=" * 70)
+    print("[Video Agent] Uploaded Image Mode")
+    print("=" * 70)
+
+    for index, image_path in enumerate(
+        source_images,
+        start=1,
+    ):
+        if not image_path.exists():
+            raise RuntimeError(
+                f"Uploaded image for Scene {index} does not exist:\n"
+                f"{image_path}"
+            )
+
+        output_path = (
+            output_dir
+            / f"scene_{index:02d}.mp4"
+        )
+
+        duration = max(
+            float(durations[index - 1]),
+            1.0,
+        )
+
+        print(
+            f"[Video Agent] Processing Scene "
+            f"{index}/{SCENE_COUNT}: "
+            f"{image_path.name}"
+        )
+
+        # Use the existing FFmpeg image-animation function.
+        _animate_character_image(
+            image_path,
+            output_path,
+            duration,
+            width,
+            height,
+            fps,
+            index - 1,
+        )
+
+        if not output_path.exists():
+            raise RuntimeError(
+                f"Failed to create Scene {index}:\n"
+                f"{output_path}"
+            )
+
+        generated.append(output_path)
+
+        print(
+            f"[Video Agent] Scene {index} ready: "
+            f"{output_path}"
+        )
+
+    return generated
+
+# ============================================================
+# EXPORTS
+# ============================================================
+
+__all__ = [
+    "DEFAULT_OUTPUT_DIR",
+    "DEFAULT_WIDTH",
+    "DEFAULT_HEIGHT",
+    "DEFAULT_FPS",
+    "build_video",
+    "build_video_package",
+    "format_video_package",
+    "get_scene_prompts",
+    "generate_character_scene_assets",
+    "generate_uploaded_scene_assets",
+    "is_character_story",
+]
+

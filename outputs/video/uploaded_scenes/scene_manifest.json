@@ -1,0 +1,68 @@
+{
+  "mode": "uploaded_images",
+  "topic": "GTA 6 Just Revealed a Massive Number of New Gameplay Details - VICE",
+  "scene_count": 6,
+  "video_mode": "FFmpeg motion",
+  "scenes": [
+    {
+      "scene": 1,
+      "title": "Hook",
+      "narration": "",
+      "source_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scene_inputs\\scene_upload_01.png",
+      "prepared_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\uploaded_images\\scene_01.jpg",
+      "video_path": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\scene_01.mp4",
+      "image_generator": "User upload",
+      "video_generator": "FFmpeg motion"
+    },
+    {
+      "scene": 2,
+      "title": "Beginning",
+      "narration": "",
+      "source_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scene_inputs\\scene_upload_02.png",
+      "prepared_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\uploaded_images\\scene_02.jpg",
+      "video_path": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\scene_02.mp4",
+      "image_generator": "User upload",
+      "video_generator": "FFmpeg motion"
+    },
+    {
+      "scene": 3,
+      "title": "Core Idea",
+      "narration": "",
+      "source_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scene_inputs\\scene_upload_03.png",
+      "prepared_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\uploaded_images\\scene_03.jpg",
+      "video_path": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\scene_03.mp4",
+      "image_generator": "User upload",
+      "video_generator": "FFmpeg motion"
+    },
+    {
+      "scene": 4,
+      "title": "Key Facts",
+      "narration": "",
+      "source_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scene_inputs\\scene_upload_04.png",
+      "prepared_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\uploaded_images\\scene_04.jpg",
+      "video_path": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\scene_04.mp4",
+      "image_generator": "User upload",
+      "video_generator": "FFmpeg motion"
+    },
+    {
+      "scene": 5,
+      "title": "Why It Matters",
+      "narration": "",
+      "source_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scene_inputs\\scene_upload_05.png",
+      "prepared_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\uploaded_images\\scene_05.jpg",
+      "video_path": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\scene_05.mp4",
+      "image_generator": "User upload",
+      "video_generator": "FFmpeg motion"
+    },
+    {
+      "scene": 6,
+      "title": "Conclusion",
+      "narration": "",
+      "source_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scene_inputs\\scene_upload_06.png",
+      "prepared_image": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\uploaded_images\\scene_06.jpg",
+      "video_path": "C:\\Users\\NANDINI\\OneDrive\\Documents\\Youtube_Creator_studio\\outputs\\video\\uploaded_scenes\\scene_06.mp4",
+      "image_generator": "User upload",
+      "video_generator": "FFmpeg motion"
+    }
+  ]
+}

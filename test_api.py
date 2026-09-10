@@ -63,7 +63,7 @@ except requests.exceptions.ConnectionError:
     )
 
     print(
-        "Try: ollama run qwen2.5:7b"
+        "Try: ollama run qwen2.5:3b"
     )
 
 except requests.exceptions.Timeout:
