@@ -712,7 +712,7 @@ def _negative(story: bool) -> str:
     return base
 
 
-def generate_thumbnail_image(
+def _generate_gemini_thumbnail_image(
     concept: Dict[str, Any],
     output_path: str | Path = "outputs/thumbnail/thumbnail_gemini.png",
     reference_path: str | Path | None = None,
@@ -766,7 +766,7 @@ def generate_thumbnail_image(
                 }
             )
 
-    image_config: Dict[str, Any] = {"aspectRatio": "16:9"}
+    image_config: Dict[str, Any] = {"aspectRatio": concept.get("aspect_ratio", "16:9")}
 
     if model.startswith("gemini-3"):
         image_config["imageSize"] = os.getenv(
@@ -775,7 +775,7 @@ def generate_thumbnail_image(
         )
 
     url = (
-        "https://generativelanguage.googleapis.com/v1/models/"
+        "https://generativelanguage.googleapis.com/v1beta/models/"
         f"{model}:generateContent"
     )
 
@@ -786,7 +786,7 @@ def generate_thumbnail_image(
             "contents": [{"parts": parts}],
             "generationConfig": {
                 "responseModalities": ["IMAGE"],
-                "responseFormat": {"image": image_config},
+                "imageConfig": image_config,
             },
         },
         timeout=int(os.getenv("GEMINI_IMAGE_TIMEOUT", "180")),
@@ -826,14 +826,15 @@ def generate_thumbnail_image(
 def generate_thumbnail_package(
     script: Any,
     seo: Any = None,
+    *, topic_override=None, visual_context="",
 ) -> Dict[str, Any]:
     """Create six fully topic-driven thumbnail concepts."""
 
-    topic = _topic(script, seo)
-    primary = _primary(seo, topic)
+    topic = _clean(topic_override) if topic_override else _topic(script, seo)
+    primary = _norm(topic) if topic_override else _primary(seo, topic)
     narration = _narration(script)
 
-    story = _is_story(topic, seo, script)
+    story = False if topic_override else _is_story(topic, seo, script)
     bible = _character_bible(script) if story else ""
     moment = _story_details(script) if story else ""
 
@@ -873,6 +874,9 @@ def generate_thumbnail_package(
             }
         )
 
+    if topic_override:
+        for concept in concepts:
+            concept["image_prompt"] += " Educational visual reference from the validated script: " + visual_context[:1800] + ". Use only relevant scientific elements; preserve their relationships."
     seo_keywords = _dedupe(
         _walk(
             seo,
@@ -987,3 +991,12 @@ __all__ = [
     "generate_thumbnail_image",
     "format_thumbnail_package",
 ]
+
+
+def generate_thumbnail_with_provider(concept, output_path, reference_path=None):
+    from agents.thumbnail_fallback import render_thumbnail
+    return render_thumbnail(concept, output_path, _generate_gemini_thumbnail_image, reference_path)
+
+def generate_thumbnail_image(concept, output_path="outputs/thumbnail/thumbnail_gemini.png", reference_path=None):
+    # Preserve legacy public API and provider behaviour.
+    return _generate_gemini_thumbnail_image(concept, output_path, reference_path)

@@ -41,3 +41,25 @@ exports/docx/
 # Testing
 .pytest_cache/views/story_planner_backup.py
 views/story_planner_backup.py
+
+# STEM Project - Generated Files
+manim_venv/
+outputs/
+media/
+backups/
+*backup*/
+*.bak
+*.bak*
+*.backup*
+*.sqlite
+*.db-journal
+.pytest_cache/
+.env.*
+!.env.example
+secrets.toml
+credentials.json
+*_source.txt
+*_review.txt
+*_integration.txt
+*.zip
+

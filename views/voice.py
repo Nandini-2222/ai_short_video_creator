@@ -663,6 +663,9 @@ def _render_voice_selector() -> Optional[str]:
 # ============================================================
 
 def render_voice() -> None:
+    from stem_engine.educational_workflow import educational_mode
+    if educational_mode(st.session_state):
+        return render_staged_educational_voice()
 
     st.title(
         "🎙️ Voice Creator"
@@ -1152,3 +1155,199 @@ __all__ = [
     "show",
     "voice_page",
 ]
+
+
+def render_staged_educational_voice():
+    from stem_engine.educational_workflow import get_workflow, educational_script_text, save_educational_voice
+    from stem_engine.adaptive_pipeline import prepare_adaptive_voice
+    st.title("Educational Voice Creator")
+    workflow = get_workflow(st.session_state)
+    if not educational_script_text(st.session_state):
+        st.warning("Complete the educational Script Generator first.")
+        return
+    context = workflow["script"]["adaptive_context"]
+    st.write(workflow["topic"])
+    st.caption(f"Target: {workflow['settings']['target_duration']} seconds; tolerance: 5%")
+    voices = list_voices()
+
+    if not voices:
+        st.error("No installed narration voices found.")
+        return
+
+    voices = sorted(
+        voices,
+        key=lambda v: (
+            "david" not in v["name"].lower(),
+            v["name"]
+        )
+    )
+
+    from stem_engine.voice_approval_guard import (
+        selection_key, request_selection, approval_error
+    )
+
+    voice_options = {v["id"]: v["name"] for v in voices}
+
+    current_run = str(context["run_directory"])
+
+    if st.session_state.get("edu_voice_widget_run") != current_run:
+        saved = (workflow.get("voice") or {}).get(
+            "requested_voice_selection"
+        )
+
+        if saved and str(saved[0]) == current_run:
+            if saved[1] in voice_options:
+                st.session_state["staged_edu_voice_id"] = saved[1]
+
+            if int(saved[2]) in range(160, 211, 5):
+                st.session_state["staged_edu_natural_rate"] = int(saved[2])
+
+        st.session_state["edu_voice_widget_run"] = current_run
+
+    voice_id = st.selectbox(
+        "Narration Voice",
+        options=list(voice_options),
+        format_func=lambda value: voice_options[value],
+        key="staged_edu_voice_id"
+    )
+
+    rate = st.slider(
+        "Narration Speed",
+        160, 210, 165, 5,
+        key="staged_edu_natural_rate"
+    )
+
+    st.caption(
+        "Your selected narrator is preserved throughout "
+        "the video. Duration optimization avoids slow narration."
+    )
+    # PHASE8F4B_VOICE_PREVIEW
+    import hashlib
+    import subprocess
+    import sys
+
+    preview_key = hashlib.sha256(
+        f"{voice_id}|{rate}".encode()
+    ).hexdigest()[:16]
+
+    preview_dir = Path.home() / "stem_runs" / "ui_voice_previews"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+
+    preview_path = preview_dir / f"{preview_key}.wav"
+
+    if not preview_path.is_file():
+        preview_code = """
+import sys
+import pyttsx3
+
+engine = pyttsx3.init()
+engine.setProperty("voice", sys.argv[1])
+engine.setProperty("rate", int(sys.argv[2]))
+engine.setProperty("volume", 1.0)
+engine.save_to_file(
+    "Welcome! Let us explore an interesting concept "
+    "through a simple visual explanation.",
+    sys.argv[3]
+)
+engine.runAndWait()
+"""
+        try:
+            with st.spinner("Loading voice preview..."):
+                subprocess.run(
+                    [
+                        sys.executable, "-c", preview_code,
+                        voice_id, str(rate), str(preview_path)
+                    ],
+                    capture_output=True,
+                    check=True,
+                    timeout=30
+                )
+
+        except Exception as exc:
+            preview_path.unlink(missing_ok=True)
+            st.warning(f"Voice preview unavailable: {exc}")
+
+    if preview_path.is_file():
+        st.caption("Preview of your selected narrator")
+        st.audio(preview_path.read_bytes(), format="audio/wav")
+
+    selection = selection_key(
+        context["run_directory"], voice_id, rate
+    )
+
+    request_selection(st.session_state, selection)
+
+    if st.button("Prepare Educational Voice", type="primary", key="staged_edu_voice"):
+        st.session_state["edu_approved_voice_selection"] = None
+        try:
+            with st.spinner("Preparing and validating synchronized narration..."):
+                import json
+
+                original_path = (
+                    Path(context["run_directory"]) /
+                    "04_stage_context.json"
+                )
+
+                original_context = context
+
+                if original_path.is_file():
+                    candidate = json.loads(
+                        original_path.read_text(encoding="utf-8")
+                    )
+
+                    if (
+                        candidate.get("status") == "content_prepared"
+                        and candidate.get("topic") == context.get("topic")
+                        and candidate.get("run_directory") == context.get("run_directory")
+                    ):
+                        original_context = candidate
+
+                approved = prepare_adaptive_voice(
+                    original_context,
+                    voice_rate=rate,
+                    voice_id=voice_id
+                )
+
+            approved["requested_voice_selection"] = list(selection)
+            save_educational_voice(st.session_state, approved)
+            st.session_state["edu_approved_voice_selection"] = selection
+            st.success("Voice approved. Continue to Video Creator.")
+        except Exception as exc:
+            st.error(str(exc))
+            report = Path(context["run_directory"]) / "05_duration_report.json"
+            if report.is_file():
+                import json
+                with st.expander("Duration diagnostics"):
+                    st.json(json.loads(report.read_text(encoding="utf-8")))
+            st.info("Your script is preserved. You can retry voice preparation; rendering requires approved audio.")
+    voice = get_workflow(st.session_state).get("voice")
+
+    if voice and approval_error(st.session_state, voice):
+        st.info(
+            "Prepare narration for the current voice and speed. "
+            "Previously generated audio is not shown here."
+        )
+        return
+
+    if voice:
+        package = voice["voice_ready"]
+        audio = Path(package["combined_audio"])
+        if audio.is_file():
+            st.audio(str(audio))
+            st.download_button("Download narration", audio.read_bytes(), "educational_narration.wav")
+        else:
+            st.warning("Saved audio file is missing. Prepare voice again.")
+        st.subheader("Individual scene narrations")
+        for scene in package["scenes"]:
+            number = scene["scene_number"]
+            title = scene.get("scene_title", scene.get("title", ""))
+            with st.expander(f"Scene {number} - {title} ({scene.get('duration_seconds', 0):.2f}s)"):
+                st.write(scene["narration"])
+                path = Path(scene["audio_path"])
+                if path.is_file():
+                    st.audio(str(path))
+                    st.download_button("Download scene audio", path.read_bytes(), f"scene_{number:02d}.wav", key=f"edu_audio_{number}")
+                else:
+                    st.warning("Scene audio file missing.")
+        with st.expander("Duration validation details"):
+            st.json(voice["duration_report"], expanded=False)

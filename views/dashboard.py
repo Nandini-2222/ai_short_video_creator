@@ -1,5 +1,6 @@
 import streamlit as st
 from database.session import get_topic
+from database.educational_store import counts
 
 def show_dashboard():
     st.title("🏠 Dashboard")
@@ -10,19 +11,23 @@ def show_dashboard():
     if topic:
         st.info(f"📝 Current Topic: {topic}")
 
+    data = counts()
+
+    st.caption('Saved project totals across both production modes.')
+
     col1, col2, col3, col4 = st.columns(4)
 
     with col1:
-        st.metric("Scripts", 0)
+        st.metric("Scripts", data["script"])
 
     with col2:
-        st.metric("Research", 0)
+        st.metric("Research", data["research"])
 
     with col3:
-        st.metric("Videos", 0)
+        st.metric("Videos", data["video"])
 
     with col4:
-        st.metric("Trending", 0)
+        st.metric("STEM Projects", data["projects"])
 
     st.divider()
 

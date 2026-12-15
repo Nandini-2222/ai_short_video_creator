@@ -869,6 +869,27 @@ def show_story_planner() -> None:
     st.title(
         "🧭 Story Planner"
     )
+    generation_mode = st.radio(
+        "Production Mode",
+        [
+            "Original AI Video",
+            "STEM Educational Animation",
+        ],
+        horizontal=True,
+        key="story_production_mode",
+    )
+
+    st.session_state["active_production_mode"] = generation_mode
+
+    if generation_mode == "STEM Educational Animation":
+
+        from views.educational_story_planner import (
+            render_educational_story_planner,
+        )
+
+        render_educational_story_planner()
+
+        return
 
     # ------------------------------------------------------------------
     # Load current research

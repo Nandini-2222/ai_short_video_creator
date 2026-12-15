@@ -64,7 +64,7 @@ def count_hashtags(text: str) -> int:
     section = _section(text, "🔥 Trending Hashtags")
     if not section:
         # Fallback for a renderer that strips the emoji.
-        section = _section(text, "Trending Hashtags")
+        section = _section(text, "Trending Hashtags") or _section(text, "Relevant Hashtags")
 
     if not section:
         return 0
@@ -93,7 +93,7 @@ def count_youtube_tags(text: str) -> int:
 
     # Remove explanatory/formatting lines if present.
     section = re.sub(r"\*.*?\*", "", section, flags=re.DOTALL)
-    section = section.replace("\n", " ")
+    section = section.replace("---", "").replace("\n", " ")
 
     tags = [
         tag.strip(" `")
@@ -129,13 +129,15 @@ def show_seo():
     # LOAD SCRIPT
     # ======================================================
 
-    script = get_script()
+    from stem_engine.educational_workflow import educational_mode, educational_script_text, get_workflow, save_educational_seo
+    educational = educational_mode(st.session_state)
+    script = educational_script_text(st.session_state) if educational else get_script()
 
     if not script:
         st.warning("⚠ Please generate a Script first.")
         return
 
-    saved_seo = get_seo()
+    saved_seo = get_workflow(st.session_state).get("seo") if educational else get_seo()
 
     # ======================================================
     # HEADER
@@ -264,7 +266,12 @@ def show_seo():
     ):
         with st.spinner("🧠 Building your YouTube SEO package..."):
             try:
-                seo = generate_seo(script)
+                if educational:
+                    workflow = get_workflow(st.session_state)
+                    from stem_engine.semantic_metadata import seo as semantic_seo
+                    seo = semantic_seo(workflow["script"]["adaptive_context"]["content"], (workflow.get("story_plan") or {}).get("audience"))
+                else:
+                    seo = generate_seo(script)
             except Exception as exc:
                 st.error(
                     "🚨 SEO generation failed.\n\n"
@@ -281,11 +288,16 @@ def show_seo():
         # ==================================================
 
         try:
-            save_seo(seo)
+            if educational:
+                save_educational_seo(st.session_state, seo)
+            else:
+                save_seo(seo)
 
-            project_id = get_project_id()
+            project_id = None if educational else get_project_id()
 
-            if project_id is not None:
+            if educational:
+                st.success("SEO saved to educational project.")
+            elif project_id is not None:
                 update_seo(project_id, seo)
                 st.success(
                     f"✅ SEO Package saved to Project #{project_id}"

@@ -34,8 +34,8 @@ from utils.ai_client import generate_research
 
 MAX_SOURCES = 6
 MAX_RESULTS_PER_SEARCH = 6
-MAX_FACTS = 5
-MAX_FACTS_PER_SOURCE = 3
+MAX_FACTS = 12
+MAX_FACTS_PER_SOURCE = 6
 
 # Local fallback model. This is used directly when Tavily is unavailable
 # or when web research cannot provide enough usable facts.
@@ -52,6 +52,8 @@ BLOCKED_DOMAINS = {
     "tiktok.com",
     "pinterest.com",
     "quora.com",
+    "brainly.in",
+    "brainly.com",
 }
 
 GOOD_DOMAINS = {
@@ -90,7 +92,7 @@ def clean_text(value):
 
 
 def normalize_url(url):
-    return clean_text(url).rstrip("/")
+    return clean_text(url).split("#", 1)[0].rstrip("/")
 
 
 def get_domain(url):
@@ -211,7 +213,8 @@ def topic_words(text):
 
 def topic_match_score(text, topic):
     text_words = topic_words(text)
-    topic_word_set = topic_words(topic)
+    from stem_engine.topic_normalization import concept_query
+    topic_word_set = topic_words(concept_query(topic))
 
     if not topic_word_set:
         return 0
@@ -276,7 +279,15 @@ def split_sentences(text):
 
 def clean_sentence(sentence):
     sentence = clean_text(sentence)
+    sentence = re.sub(r"^(?:>\s*|\*\*|`)+", "", sentence).strip()
+    sentence = re.sub(r"^(?:(?:\d{1,3}[.)]|[-•])\s+)+", "", sentence)
+    sentence = re.sub(r"(?i)«\s*prev|next\s*»", "", sentence)
+    sentence = re.sub(r"(?i)this page has been archived and is no longer updated", "", sentence)
+    sentence = re.sub(r"(?i)^#\s*the basic idea\s+", "", sentence)
+    # Remove known navigation boilerplate, not scientific content.
+    sentence = re.sub(r"(?i)^#.*?part of a series on machine learning and data mining\s+", "", sentence)
 
+    sentence = re.sub(r"^\d{1,2}\s+(?=[A-Z][a-z]+\s)", "", sentence)
     # Remove common webpage extraction artifacts.
     sentence = re.sub(
         r"\bInformation icon\b",
@@ -331,6 +342,21 @@ def is_good_sentence(sentence):
         return False
 
     lower = sentence.lower()
+    # BATCH7D12B: reject context-dependent and extraction debris.
+    if re.match(r"(?i)^(?:those|these|such|the treatment|as a result|this means|it follows)\b", sentence):
+        return False
+    if re.search(r"(?i)\banswer\s*:|\bcollege credit topic\b|[—–]{3,}", sentence):
+        return False
+    # Reject heading-like prefixes and context-dependent fragments.
+    if re.match(r"(?i)^(?:next|then|after that),?\s", sentence):
+        return False
+    if re.match(r"(?i)^(?:next,|then,|after that,|applications of|example of|examples of|this course|this article|these can be|those can be)\b", sentence):
+        return False
+    if sentence.startswith("#") or "encyclopedia of" in lower and "chapter" in lower:
+        return False
+    # Ambiguous strand-direction claims require review, not automatic rewriting.
+    if "leading strand" in lower and "lagging strand" in lower and re.search(r"[35]\s*['’′]", sentence):
+        return False
 
     # Webpage noise.
     for phrase in NOISE_PHRASES:
@@ -544,6 +570,11 @@ def source_score(source, topic):
     elif domain.endswith(".org"):
         score += 8
 
+    # Prefer institutional and educational publishers, not arbitrary .org sites.
+    if domain.endswith((".ac.uk", ".ac.in", ".edu.in", ".gov.in")) or any(domain == d or domain.endswith("." + d) for d in ("openstax.org", "khanacademy.org", "britannica.com", "nasa.gov", "ieee.org", "acm.org")):
+        score += 20
+    if domain.endswith(".wikipedia.org") or domain == "wikipedia.org":
+        score -= 8
     # Very short content is usually poor.
     if len(content) < 200:
         score -= 15
@@ -554,6 +585,12 @@ def source_score(source, topic):
 # ============================================================
 # CLAIM SCORING
 # ============================================================
+
+def _explicit_stage_claim(sentence, topic):
+    from stem_engine.adaptive_scene_planner import extract_research_stages
+    report = "## Summary\n" + sentence + "\n## Sources\nhttps://example.invalid\n## Research Status\nWeb research completed"
+    return len(extract_research_stages({"topic": topic}, report)) >= 4
+
 
 def claim_score(sentence, topic, source):
     sentence = clean_sentence(sentence)
@@ -577,8 +614,11 @@ def claim_score(sentence, topic, source):
 
     score = 0
 
+    if _explicit_stage_claim(sentence, topic):
+        score += 100
     score += match * 12
     score += title_match * 5
+    score += min(12, max(0, source_score(source, topic) / 10))
 
     # Evidence language is useful.
     if re.search(
@@ -590,11 +630,11 @@ def claim_score(sentence, topic, source):
         sentence,
         flags=re.IGNORECASE,
     ):
-        score += 8
+        score += 2
 
     # Numbers often indicate useful factual information.
     if re.search(r"\d", sentence):
-        score += 4
+        score += 1
 
     return score
 
@@ -680,6 +720,8 @@ def build_search_queries(topic):
         f"{topic} official source",
     ]
 
+    if re.search(r"\b(?:stages|steps|phases|process|workflow)\b", topic, re.I):
+        queries.insert(0, f"{topic} main stages in order official educational source")
     result = []
     seen = set()
 
@@ -714,6 +756,7 @@ def collect_sources(topic):
         )
 
         try:
+            _stats()["web_search_attempts"] += 1
             result = search_research(
                 query=query,
                 max_results=MAX_RESULTS_PER_SEARCH,
@@ -792,6 +835,13 @@ def collect_sources(topic):
             seen_urls.add(url_key)
             all_sources.append(source)
 
+        if len(all_sources) >= 3:
+            ranked = sorted(all_sources, key=lambda x: x.get("_score", 0), reverse=True)[:MAX_SOURCES]
+            selected = select_facts(topic, build_fact_pool(topic, ranked))
+            if len(selected) >= 3:
+                if not re.search(r"\b(?:stages|steps|phases|process|workflow)\b", topic, re.I) or any(_explicit_stage_claim(f, topic) for f in selected) or _stats()["web_search_attempts"] >= 2:
+                    break
+
     all_sources.sort(
         key=lambda source: source.get(
             "_score",
@@ -853,24 +903,23 @@ def build_fact_pool(topic, sources):
 # ============================================================
 
 def similar(a, b):
-    words_a = set(topic_words(a))
-    words_b = set(topic_words(b))
-
-    if not words_a or not words_b:
+    from difflib import SequenceMatcher
+    def norm(x):
+        return re.findall(r"\w+", x.casefold())
+    aa, bb = norm(a), norm(b)
+    if not aa or not bb:
         return False
-
-    overlap = len(
-        words_a.intersection(words_b)
-    )
-
-    union = len(
-        words_a.union(words_b)
-    )
-
-    return (
-        union > 0
-        and overlap / union >= 0.75
-    )
+    # Preserve potentially distinct numerical or negated claims.
+    if re.findall(r"\d+(?:\.\d+)?", a) != re.findall(r"\d+(?:\.\d+)?", b):
+        return False
+    if aa == bb:
+        return True
+    neg = {"not", "no", "never", "without", "only"}
+    if set(aa) & neg != set(bb) & neg:
+        return False
+    x, y = topic_words(a), topic_words(b)
+    return (SequenceMatcher(None, aa, bb).ratio() >= .86 or
+            bool(x and y and len(x & y)/len(x | y) >= .72))
 
 
 def select_facts(topic, candidates):
@@ -1020,162 +1069,25 @@ def ai_output_is_safe(report, topic, facts):
 # FALLBACK REPORT
 # ============================================================
 
-def fallback_research(
-    topic,
-    sources,
-    facts,
-):
-    """
-    Reliable fallback that does not require Qwen.
-    """
-
-    if not facts:
-
-        return (
-            "# Research Brief\n\n"
-            "## Topic\n"
-            f"{topic}\n\n"
-            "## Summary\n"
-            f"No reliable topic-specific facts were extracted for "
-            f"{topic}.\n\n"
-            "## Key Facts\n"
-            "No verified facts were available.\n\n"
-            "## Latest\n"
-            "No specific recent development was established.\n\n"
-            "## Why It Matters\n"
-            f"More research is needed to build a reliable brief about "
-            f"{topic}."
-        )
-
-    summary_facts = facts[:3]
-
-    # Keep summary short.
-    summary = " ".join(summary_facts[:2])
-
-    if len(summary) > 900:
-        summary = summary[:900].rsplit(" ", 1)[0] + "."
-
-    # Determine whether the topic explicitly contains a year.
-    has_year = bool(
-        re.search(
-            r"\b20\d{2}\b",
-            topic,
-        )
-    )
-
-    if has_year:
-        latest = (
-            "The selected sources were checked for information "
-            "relevant to the requested period. No separate recent "
-            "development was used unless it was clearly supported "
-            "by the sources."
-        )
-    else:
-        latest = (
-            "This is a general topic. The selected sources provide "
-            "background information rather than a specific breaking "
-            "news update."
-        )
-
-    # Clean video topic.
-    video_topic = clean_text(
-        topic
-    ).rstrip("?.!")
-
-    if video_topic.lower().startswith("how "):
-        video_subject = video_topic[4:]
-    else:
-        video_subject = video_topic
-
-    lines = [
-        "# Research Brief",
-        "",
-        "## Topic",
-        topic,
-        "",
-        "## Summary",
-        summary,
-        "",
-        "## Key Facts",
-    ]
-
-    for index, fact in enumerate(
-        facts[:MAX_FACTS],
-        start=1,
-    ):
-        lines.append(
-            f"{index}. {fact}"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## Latest",
-            latest,
-            "",
-            "## Why It Matters",
-            (
-                f"The selected evidence gives a factual foundation "
-                f"for understanding {topic}. The report stays within "
-                "what the selected sources directly support."
-            ),
-            "",
-            "## VIDEO ANGLES",
-            f"1. How {video_subject} works",
-            f"2. The key facts about {video_subject}",
-            f"3. The main ideas behind {video_subject}",
-            f"4. What the evidence shows about {video_subject}",
-            f"5. What viewers should understand about {video_subject}",
-            "",
-            "## SOURCES",
-        ]
-    )
-
-    for index, source in enumerate(
-        sources[:MAX_SOURCES],
-        start=1,
-    ):
-
-        title = clean_text(
-            source.get(
-                "title",
-                "Untitled source",
-            )
-        )
-
-        domain = clean_text(
-            source.get(
-                "domain",
-                "",
-            )
-        )
-
-        url = normalize_url(
-            source.get(
-                "url",
-                "",
-            )
-        )
-
-        lines.append(
-            f"{index}. {title} | "
-            f"Domain: {domain} | "
-            f"URL: {url}"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## Research Status",
-            (
-                "Web research completed. The report uses "
-                "topic-relevant facts from the selected sources. "
-                "Local AI synthesis was unavailable or did not "
-                "pass validation, so the reliable fallback was used."
-            ),
-        ]
-    )
-
+def fallback_research(topic, sources, facts):
+    subject = re.sub(r"(?i)^(?:explain|describe|introduce|what is|what are|introduction to)\s+", "", clean_text(topic)).rstrip("?.!") or topic
+    from stem_engine.topic_normalization import concept_query
+    subject = concept_query(topic) or subject
+    facts = [clean_sentence(f) for f in facts if is_good_sentence(f)][:MAX_FACTS]
+    # Summary uses one evidence sentence; remaining facts are not repeated.
+    summary = facts[0] if facts else "Insufficient usable evidence was extracted."
+    lines = ["# Research Brief", "", "## Topic", topic, "", "## Summary", summary, "", "## Key Facts"]
+    for i, fact in enumerate(facts[1:], 1):
+        lines.append(f"{i}. {fact}")
+    if len(facts) <= 1:
+        lines.append("No additional distinct claims were extracted.")
+    if re.search(r"(?i)\b(latest|recent|today|current|breaking|20\d{2})\b", topic):
+        lines += ["", "## Latest", "Publication dates and current developments require separate verification."]
+    angles = research_angles(subject)
+    lines += ["", "## Why It Matters", f"Understanding {subject} helps learners connect its main concepts, relationships and practical examples.", "", "## VIDEO ANGLES", f"1. A visual introduction to {subject}", *angles, "", "## SOURCES"]
+    for i, source in enumerate(sources[:MAX_SOURCES], 1):
+        lines.append(f"{i}. {clean_text(source.get('title', 'Untitled source'))} | Domain: {get_domain(source.get('url', ''))} | URL: {normalize_url(source.get('url', ''))}")
+    lines += ["", "## Research Status", "Web research completed. Extracted claims require verification against the original sources. The report was assembled deterministically without local AI synthesis. Video angles are planning suggestions, not independently verified web claims."]
     return "\n".join(lines)
 
 
@@ -1235,7 +1147,7 @@ Rules:
     )
     response.raise_for_status()
     data = response.json()
-    report = clean_text(data.get("response", ""))
+    report = str(data.get("response") or "").strip()
 
     if not report:
         raise RuntimeError("Local Qwen returned an empty fallback report.")
@@ -1257,80 +1169,49 @@ Rules:
 
     return report
 
-def research_topic(topic):
-    start_time = time.time()
+from services.research_cache import load_report, store_report
+
+from threading import local
+_research_local = local()
+
+def _stats():
+    if not hasattr(_research_local, "stats"):
+        _research_local.stats = {"web_search_attempts": 0}
+    return _research_local.stats
+
+def research_topic(topic, force_refresh=False):
+    start = time.perf_counter()
     topic = clean_text(topic)
-
-    if not topic:
-        return (
-            "# Research Error\n\n"
-            "No research topic was provided."
-        )
-
-    print(f"\n[RESEARCH] Starting: {topic}")
-
-    # 1. Try live web research first.
+    _stats().clear()
+    _stats().update(web_search_attempts=0, local_ai_attempts=0, cache_hit=False, source="none")
     try:
+        if not topic:
+            raise ValueError("No research topic was provided.")
+        if not force_refresh:
+            cached = load_report(topic)
+            if cached is not None:
+                _stats().update(cache_hit=True, source="cached_web")
+                return cached
         sources = collect_sources(topic)
-    except Exception as exc:
-        print(f"[RESEARCH] Web research unavailable: {exc}")
-        sources = []
-
-    # If web search is unavailable, continue directly to local Ollama.
-    if not sources:
-        print("[RESEARCH] Using local Ollama fallback.")
-        try:
-            return _direct_ollama_fallback(topic)
-        except Exception as exc:
-            print(f"[RESEARCH] Local Qwen fallback failed: {exc}")
-
-    # 2. If web research produced useful facts, keep the existing
-    #    source-grounded workflow.
-    if sources:
-        print(f"[RESEARCH] Sources selected: {len(sources)}")
-
-        candidates = build_fact_pool(topic, sources)
-        facts = select_facts(topic, candidates)
-        print(f"[RESEARCH] Facts selected: {len(facts)}")
-
+        facts = select_facts(topic, build_fact_pool(topic, sources)) if sources else []
         if len(facts) >= 3:
-            try:
-                prompt = build_ai_prompt(topic, facts)
-                report = generate_research(prompt)
-                if ai_output_is_safe(report, topic, facts):
-                    print("[RESEARCH] Qwen web-grounded report accepted.")
-                    return report.strip()
-                print("[RESEARCH] Qwen web-grounded output rejected. Using factual fallback.")
-            except Exception as exc:
-                print(f"[RESEARCH] Web-grounded Qwen unavailable: {exc}")
-
-            return fallback_research(topic, sources, facts)
-
-        print("[RESEARCH] Not enough usable web facts. Switching to local Qwen fallback.")
-    else:
-        print("[RESEARCH] No usable web sources. Switching to local Qwen fallback.")
-
-    # 3. Direct local fallback. This does NOT depend on Tavily or the
-    #    existing AI helper, so Tavily limits cannot block research.
-    try:
+            report = fallback_research(topic, sources, facts).replace(
+                "Local AI synthesis was unavailable or did not pass validation, so the reliable fallback was used.",
+                "The report was assembled deterministically without local AI synthesis."
+            )
+            _stats()["source"] = "live_web"
+            store_report(topic, report)
+            return report
+        _stats()["local_ai_attempts"] += 1
         report = _direct_ollama_fallback(topic)
-        print(f"[RESEARCH] Local Qwen fallback accepted in {time.time() - start_time:.1f}s")
-        return report
-    except Exception as exc:
-        print(f"[RESEARCH] Local Qwen fallback failed: {exc}")
+        _stats()["source"] = "local_only"
+        return report + "\n\n## Research Status\nLocal model only; insufficient usable live web evidence. Claims are not independently verified."
+    finally:
+        _stats()["elapsed_seconds"] = round(time.perf_counter() - start, 3)
+        print("[RESEARCH METRICS]", _stats(), flush=True)
 
-    # 4. Only if both paths fail, return a clear failure report.
-    return (
-        "# Research Brief\n\n"
-        "## Topic\n"
-        f"{topic}\n\n"
-        "## Summary\n"
-        f"No reliable research report could be generated for {topic}.\n\n"
-        "## Key Facts\n"
-        "No verified facts were available because both live web research and the local research model were unavailable.\n\n"
-        "## Why It Matters\n"
-        "Please try the topic again when the local model is available."
-    )
+def get_research_metrics():
+    return dict(_stats())
 
 
 # ============================================================
@@ -1339,3 +1220,117 @@ def research_topic(topic):
 
 def get_research(topic):
     return research_topic(topic)
+
+
+def research_angles(topic):
+    from stem_engine.profile_first import match_profile, sentences
+    matched = match_profile(topic, "intermediate")
+    if matched:
+        profile = matched[0]
+        return ["2. Identify: " + ", ".join(sentences(profile["components"])),
+                "3. Visualize: " + sentences(profile["mechanism"])[0],
+                "4. Explain: " + "; ".join(sentences(profile["model"])),
+                "5. Demonstrate: " + "; ".join(sentences(profile["example"]))]
+    return ["2. Main concepts and terminology", "3. Working process or relationships", "4. Evidence and limitations", "5. A relevant example"]
+
+# BATCH6B_RESEARCH_QUALITY_V1
+
+# PHASE17R1_GENERALIZED_EVIDENCE
+_r1_source_score=source_score
+def source_score(source,topic):
+    score=_r1_source_score(source,topic)
+    title=str(source.get('title','')).lower(); url=str(source.get('url','')).lower()
+    if any(x in title or x in url for x in ('ielts writing','ielts-writing','we asked chatgpt','we-asked-chatgpt','user-written')): return -1000
+    return score
+_r1_queries=build_search_queries
+def build_search_queries(topic):
+    queries=_r1_queries(topic)
+    return list(dict.fromkeys([topic+' authoritative educational explanation',*queries]))
+
+
+
+# PHASE20A9_RESEARCH_ENRICHMENT
+
+from functools import wraps as _a9_wraps
+from copy import deepcopy as _a9_copy
+
+from stem_engine.research_evidence_enrichment import (
+    enrich_research as _a9_enrich
+)
+
+_a9_original_research = research_topic
+_a9_last_enrichment = {}
+
+
+def get_research_enrichment_metrics():
+
+    return _a9_copy(_a9_last_enrichment)
+
+
+@_a9_wraps(_a9_original_research)
+def research_topic(topic, *args, **kwargs):
+
+    global _a9_last_enrichment
+
+    _a9_last_enrichment = {}
+
+    report = _a9_original_research(
+        topic, *args, **kwargs
+    )
+
+    if not isinstance(report, str):
+        return report
+
+    def followup(query):
+
+        # Call the original function directly.
+        # Avoid recursive enrichment.
+
+        return _a9_original_research(
+            query,
+            force_refresh=True
+        )
+
+    try:
+
+        result = _a9_enrich(
+            topic,
+            report,
+            followup,
+            max_requests=4
+        )
+
+        _a9_last_enrichment = {
+            key: value
+            for key, value in result.items()
+            if key != "report"
+        }
+
+        print(
+            "[RESEARCH ENRICHMENT]",
+            "Follow-up requests:",
+            result["followup_requests"],
+            "| Remaining gaps:",
+            result[
+                "remaining_missing_explanations"
+            ]
+        )
+
+        return result["report"]
+
+    except Exception as error:
+
+        _a9_last_enrichment = {
+            "status": "enrichment_failed",
+            "error": str(error),
+            "requires_review": True
+        }
+
+        print(
+            "[RESEARCH ENRICHMENT WARNING]",
+            error
+        )
+
+        # Preserve the original research on failure.
+        return report
+

@@ -19,6 +19,8 @@ This view:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import hashlib
 import os
 import re
@@ -76,6 +78,9 @@ def _get_session_value(*keys: str) -> Any:
 
 def _get_script_from_session() -> str:
     """Find the completed script in session state."""
+    from stem_engine.educational_workflow import educational_mode, educational_script_text
+    if educational_mode(st.session_state):
+        return educational_script_text(st.session_state)
     value = _get_session_value(
         "script",
         "generated_script",
@@ -101,6 +106,9 @@ def _get_script_from_session() -> str:
 
 def _get_seo_from_session() -> Any:
     """Find the completed SEO package without losing structured title fields."""
+    from stem_engine.educational_workflow import educational_mode, get_workflow
+    if educational_mode(st.session_state):
+        return get_workflow(st.session_state).get("seo") or ""
     value = _get_session_value(
         "seo",
         "seo_content",
@@ -342,7 +350,7 @@ def _render_package_summary(
     with col2:
         st.metric(
             "Format",
-            "16:9",
+            package.get("generation", {}).get("aspect_ratio", "16:9"),
         )
 
     with col3:
@@ -691,7 +699,7 @@ def _render_selected_concept(
         )
 
         st.caption(
-            "Recommended format: 16:9"
+            "Format: " + str(package.get("generation", {}).get("aspect_ratio", "16:9"))
         )
 
     with col2:
@@ -829,6 +837,18 @@ def show_thumbnail() -> None:
 
     st.divider()
 
+    from stem_engine.educational_workflow import educational_mode
+    if educational_mode(st.session_state):
+        from stem_engine.educational_workflow import get_workflow
+        saved = get_workflow(st.session_state)
+        if not st.session_state.get("thumbnail_package") and saved.get("thumbnail"):
+            st.session_state["thumbnail_package"] = saved["thumbnail"]
+            st.session_state["thumbnail_image_path"] = saved.get("thumbnail_image_path")
+        existing = st.session_state.get("thumbnail_package") or {}
+        default_ratio = existing.get("generation", {}).get("aspect_ratio", "9:16")
+        ratio = st.radio("Thumbnail aspect ratio", ["9:16", "16:9"], index=int(default_ratio == "16:9"), horizontal=True)
+    else:
+        ratio = "16:9"
     generate_clicked = st.button(
         "✨ Generate Thumbnail Concepts",
         type="primary",
@@ -841,10 +861,16 @@ def show_thumbnail() -> None:
             "Creating thumbnail concepts..."
         ):
             try:
-                package = generate_thumbnails(
-                    script,
-                    seo_context,
-                )
+                from stem_engine.educational_workflow import educational_mode, get_workflow
+                if educational_mode(st.session_state):
+                    from agents.thumbnail_agent import generate_thumbnail_package
+                    workflow = get_workflow(st.session_state)
+                    scenes = workflow["script"]["adaptive_context"]["content"]["scenes"]
+                    visual = " ".join(s["narration"] for s in scenes if s.get("scene_number") in (2, 3))
+                    from stem_engine.semantic_metadata import thumbnails
+                    package = thumbnails(workflow["script"]["adaptive_context"]["content"], ratio)
+                else:
+                    package = generate_thumbnails(script, seo_context)
 
                 if not isinstance(
                     package,
@@ -873,6 +899,7 @@ def show_thumbnail() -> None:
                     if title_match:
                         package["topic"] = title_match.group(1).strip()
 
+                st.session_state.pop("thumbnail_image_path", None)
                 st.session_state[
                     "thumbnail_package"
                 ] = package
@@ -884,6 +911,9 @@ def show_thumbnail() -> None:
                     1,
                 )
 
+                from stem_engine.educational_workflow import educational_mode, save_educational_thumbnail
+                if educational_mode(st.session_state):
+                    save_educational_thumbnail(st.session_state, package)
                 st.success(
                     "Thumbnail concepts generated successfully."
                 )
@@ -964,57 +994,63 @@ def show_thumbnail() -> None:
         "### 🖼️ Image Generation"
     )
 
-    if not os.getenv("GEMINI_API_KEY", "").strip():
-        st.warning(
-            "Gemini image generation is not configured. Add GEMINI_API_KEY to .env "
-            "to render the selected thumbnail. The concept and prompt generation "
-            "still work fully without Gemini."
-        )
-    else:
-        st.success(
-            "Hybrid mode: Ollama/Qwen prepares the content and thumbnail prompt; "
-            "Gemini is used only to render the final image."
-        )
-        render_clicked = st.button(
-            "🖼️ Generate Selected Thumbnail with Gemini",
-            type="primary",
-            use_container_width=True,
-        )
-        if render_clicked:
-            selected = _get_selected_concept(package)
-            if not selected:
-                st.error("No thumbnail concept is selected.")
-            else:
-                try:
-                    with st.spinner("Rendering the selected thumbnail with Gemini…"):
-                        topic_key = hashlib.sha256(
-                            str(package.get("topic", "")).encode("utf-8", errors="ignore")
-                        ).hexdigest()[:12]
-                        concept_id = int(selected.get("id", 1))
-                        output = (
-                            Path("outputs") / "thumbnail" /
-                            f"thumbnail_{topic_key}_c{concept_id}.png"
-                        )
-                        output = generate_thumbnail_image(selected, output)
-                    st.session_state["thumbnail_image_path"] = str(output)
-                    st.success("Thumbnail image generated successfully.")
-                except Exception as exc:
-                    st.error(f"Thumbnail image generation failed: {exc}")
+    from stem_engine.educational_workflow import educational_mode, get_workflow, save_educational_thumbnail
+    edu = educational_mode(st.session_state)
+    st.caption("Uses the current educational video when available. Scientific diagrams, AI image providers and offline covers are also supported." if edu else "Gemini image generation.")
+    selected = _get_selected_concept(package)
+    if edu and selected and selected.get("aspect_ratio") != ratio:
+        st.warning("Aspect ratio changed. Generate Thumbnail Concepts again before rendering.")
+        return
+    if st.button("Generate Selected Thumbnail", type="primary", key="batch6a_render"):
+        try:
+            if not selected: raise ValueError("Select a concept first")
+            from uuid import uuid4
+            output = Path("outputs/thumbnail") / (uuid4().hex + ".png")
+            with st.spinner("Rendering thumbnail..."):
+                if edu:
+                    from agents.thumbnail_agent import generate_thumbnail_with_provider
+                    # EDUCATIONAL_FRAME_THUMBNAIL_A16
+                    from agents.educational_thumbnail import generate_educational_thumbnail
 
-        image_path = st.session_state.get("thumbnail_image_path")
-        if image_path:
-            from pathlib import Path
-            path = Path(image_path)
-            if path.exists():
-                st.image(str(path), caption="Generated 16:9 thumbnail", use_container_width=True)
-                with open(path, "rb") as image_file:
-                    st.download_button(
-                        "⬇️ Download Thumbnail Image",
-                        data=image_file.read(),
-                        file_name="thumbnail.png",
-                        mime="image/png",
-                        use_container_width=True,
-                    )
+                    workflow = get_workflow(st.session_state)
+                    video = workflow.get("video") or {}
+                    video_path = video.get("final_video")
+
+                    context = (workflow.get("script") or {}).get("adaptive_context") or {}
+                    voice_ready = context.get("voice_ready") or {}
+
+                    if video_path and Path(video_path).is_file():
+                        try:
+                            output, provider = generate_educational_thumbnail(
+                                selected, output, video_path,
+                                voice_ready.get("scenes")
+                            )
+                        except Exception:
+                            output, provider = generate_educational_thumbnail(
+                                selected, output
+                            )
+                    else:
+                        try:
+                            output, provider = generate_thumbnail_with_provider(
+                                selected, output
+                            )
+                        except Exception:
+                            output, provider = generate_educational_thumbnail(
+                                selected, output
+                            )
+                    package["generation"].update(provider=provider, mode="image_ready", image_generation_required=False, selected_concept_id=selected["id"])
+                    save_educational_thumbnail(st.session_state, package, output)
+                else:
+                    output = generate_thumbnail_image(selected, output)
+                    provider = "Gemini"
+            st.session_state["thumbnail_image_path"] = str(output)
+            st.success("Thumbnail generated with " + provider)
+        except Exception as exc:
+            st.error(f"Thumbnail image generation failed: {exc}")
+    image_path = st.session_state.get("thumbnail_image_path")
+    if image_path and Path(image_path).is_file():
+        st.image(image_path, caption="Generated thumbnail — " + str(package.get("generation",{}).get("provider","Gemini")))
+        st.download_button("Download Thumbnail Image", Path(image_path).read_bytes(), file_name="thumbnail.png", mime="image/png")
 
 
 # ---------------------------------------------------------------------------

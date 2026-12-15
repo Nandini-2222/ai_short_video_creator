@@ -1724,6 +1724,7 @@ def _chapters(
 
 def generate_seo(
     script: Any,
+    *, topic_override=None, duration=None, audience=None,
 ) -> str:
 
     script = str(
@@ -1749,14 +1750,12 @@ def generate_seo(
         script
     )
 
-    topic = _extract_topic(
-        script
-    )
+    topic = _clean(topic_override) if topic_override else _extract_topic(script)
+    if topic_override:
+        topic = re.sub(r"^(?:explain|describe|introduce)\s+", "", topic, flags=re.I)
+        narration = _clean(" ".join(line for line in script.splitlines() if not line.lstrip().startswith("#")))
 
-    story = _is_story(
-        topic,
-        script,
-    )
+    story = False if topic_override else _is_story(topic, script)
 
     primary = _primary(
         topic
@@ -1796,11 +1795,10 @@ def generate_seo(
         story,
     )
 
-    description = _description(
-        topic,
-        narration,
-        story,
-    )
+    description = _description(topic, narration, story)
+    if topic_override:
+        thumbnails = [x.replace("60 SECONDS", f"{duration} SECONDS") for x in thumbnails] if duration else [x for x in thumbnails if x != "IN 60 SECONDS"]
+        alternatives = [x.replace("for Beginners", "Visual Guide") for x in alternatives]
 
     # --------------------------------------------------------------
     # Search intent.
@@ -1851,7 +1849,7 @@ def generate_seo(
         [
             "# 🎯 Best SEO Title",
             "",
-            topic,
+            f"{topic} Explained Visually" if topic_override else topic,
             "",
             "---",
             "",
@@ -1965,10 +1963,7 @@ def generate_seo(
     )
 
     lines.extend(
-        _audience(
-            topic,
-            story,
-        )
+        [f"**Primary audience:** {audience}", f"**Learning goal:** Understand {topic}."] if topic_override and audience else _audience(topic, story)
     )
 
     # --------------------------------------------------------------

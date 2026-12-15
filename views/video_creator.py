@@ -281,9 +281,39 @@ def render_video_creator() -> None:
         "or six uploaded images, with motion and the real narration timeline."
     )
 
+    
+    from stem_engine.educational_workflow import educational_mode
+    if educational_mode(st.session_state):
+        from views.educational_video import render_educational_video
+        return render_educational_video()
+
+    generation_mode = st.radio(
+        "Video Generation Mode",
+        [
+            "Original AI Video Creator",
+            "Dynamic Educational Animation",
+        ],
+        index=0,
+        horizontal=True,
+        key="main_video_generation_mode",
+    )
+
+    if generation_mode == "Dynamic Educational Animation":
+
+        from views.educational_video import (
+            render_educational_video,
+        )
+
+        render_educational_video(
+            default_topic=_topic_from_session()
+        )
+
+        return
+
     topic = _topic_from_session()
     story_plan = _get_story_plan()
     voice_package = _get_voice_package()
+
 
     # -----------------------------------------------------------------------
     # Status

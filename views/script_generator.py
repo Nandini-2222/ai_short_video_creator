@@ -1292,10 +1292,38 @@ def show_script_generator():
 
     import streamlit as st
 
-    st.title("?? AI Script Generator")
+    st.title("📝 AI Script Generator")
     st.caption(
         "Generate a complete YouTube Shorts script from your Story Planner."
     )
+
+    production_mode = st.radio(
+        "Production Mode",
+        [
+            "Original AI Video",
+            "STEM Educational Animation",
+        ],
+        index=(
+            1 if st.session_state.get(
+                "story_production_mode"
+            ) == "STEM Educational Animation"
+            else 0
+        ),
+        horizontal=True,
+        key="script_production_mode",
+    )
+
+    st.session_state["active_production_mode"] = production_mode
+
+    if production_mode == "STEM Educational Animation":
+
+        from views.educational_script import (
+            render_educational_script,
+        )
+
+        render_educational_script()
+
+        return
 
     story_plan = (
         st.session_state.get("story_plan")

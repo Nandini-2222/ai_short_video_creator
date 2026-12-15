@@ -22,6 +22,12 @@ def show_history():
 
     st.title("📜 Project History")
 
+    from views.educational_history import show_educational_history
+    mode = st.radio("Production mode", ["All", "STEM", "Original"], horizontal=True, key="history_mode_filter")
+    if mode != "Original":
+        show_educational_history()
+    if mode == "STEM":
+        return
     projects = get_projects()
 
     if not projects:
@@ -32,7 +38,7 @@ def show_history():
 
         project_id = project[0]
         topic = project[1]
-        created = project[2]
+        created = project[3]
 
         with st.expander(f"📂 {topic}"):
 
@@ -54,6 +60,12 @@ def show_history():
 
                     data = get_project(project_id)
 
+                    st.session_state["active_production_mode"] = "Original AI Video"
+                    st.session_state["story_production_mode"] = "Original AI Video"
+                    st.session_state["restore_original_research"] = True
+                    st.session_state["research_report"] = data[2] or ""
+                    st.session_state["research_topic"] = data[1]
+                    st.session_state.pop("research_metrics", None)
                     save_project_id(data[0])
                     save_topic(data[1])
                     save_research(data[2] or "")

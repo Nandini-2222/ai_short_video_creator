@@ -1,3 +1,4 @@
+
 """
 Local AI client for Ollama.
 
@@ -6,6 +7,13 @@ Provides separate generation helpers for:
 - Trending agent
 - Research agent
 - Story Planner agent
+- Educational Content Generator
+
+Supports:
+- Configurable request timeout
+- Native JSON generation
+- JSON schema-constrained generation
+- Existing agent compatibility
 """
 
 import time
@@ -22,7 +30,7 @@ from utils.config import (
 # MODEL SETTINGS
 # ==========================================================
 
-# Keep the timeout reasonable so the UI does not appear frozen.
+# Default timeout for existing agents.
 REQUEST_TIMEOUT = 60
 
 DEFAULT_RETRIES = 1
@@ -43,9 +51,6 @@ RESEARCH_NUM_PREDICT = 900
 
 
 # Story Planner
-#
-# Story Planner does not need a huge response.
-# Keeping this smaller makes Qwen considerably faster on CPU.
 STORY_MODEL = "qwen2.5:3b"
 STORY_NUM_PREDICT = 500
 
@@ -61,9 +66,39 @@ def generate_local(
     temperature=0.3,
     model=None,
     num_ctx=4096,
+    timeout=REQUEST_TIMEOUT,
+    response_format=None,
 ):
     """
     Generate text using a local Ollama model.
+
+    Parameters
+    ----------
+    prompt:
+        Input prompt for the model.
+
+    retries:
+        Number of generation attempts.
+
+    num_predict:
+        Maximum number of output tokens.
+
+    temperature:
+        Controls generation randomness.
+
+    model:
+        Ollama model name.
+
+    num_ctx:
+        Model context size.
+
+    timeout:
+        HTTP request timeout in seconds.
+
+    response_format:
+        None for normal text generation.
+        "json" for native JSON generation.
+        Dictionary for JSON schema-constrained generation.
     """
 
     if not prompt or not str(prompt).strip():
@@ -76,9 +111,11 @@ def generate_local(
     last_error = None
 
     for attempt in range(retries):
+
         start_time = time.time()
 
         try:
+
             print(
                 f"[AI CLIENT] Model: "
                 f"{selected_model}"
@@ -100,28 +137,95 @@ def generate_local(
             )
 
             print(
+                f"[AI CLIENT] Timeout: "
+                f"{timeout} seconds"
+            )
+
+            print(
                 f"[AI CLIENT] Attempt "
                 f"{attempt + 1}/{retries}"
             )
 
+            # ==========================================
+            # BUILD OLLAMA REQUEST PAYLOAD
+            # ==========================================
+
+            payload = {
+                "model": selected_model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {
+                    "temperature": temperature,
+                    "num_predict": num_predict,
+                    "num_ctx": num_ctx,
+                },
+            }
+
+            # Enable structured output only when requested.
+            # Existing agents continue using normal text.
+
+            if response_format is not None:
+
+                payload["format"] = response_format
+
+                if isinstance(response_format, dict):
+
+                    print(
+                        "[AI CLIENT] Response format: "
+                        "JSON Schema"
+                    )
+
+                else:
+
+                    print(
+                        f"[AI CLIENT] Response format: "
+                        f"{response_format}"
+                    )
+
+            # ==========================================
+            # SEND REQUEST TO OLLAMA
+            # ==========================================
+
             response = requests.post(
                 OLLAMA_URL,
-                json={
-                    "model": selected_model,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {
-                        "temperature": temperature,
-                        "num_predict": num_predict,
-                        "num_ctx": num_ctx,
-                    },
-                },
-                timeout=REQUEST_TIMEOUT,
+                json=payload,
+                timeout=timeout,
             )
 
             response.raise_for_status()
 
             data = response.json()
+
+            # STRUCTURED_RESPONSE_DIAGNOSTICS_V1
+
+            if response_format is not None:
+
+                done_reason = data.get(
+                    "done_reason", "unknown"
+                )
+
+                print(
+                    "[AI CLIENT] Completion reason:",
+                    done_reason,
+                )
+
+                print(
+                    "[AI CLIENT] Input tokens:",
+                    data.get("prompt_eval_count"),
+                )
+
+                print(
+                    "[AI CLIENT] Output tokens:",
+                    data.get("eval_count"),
+                )
+
+                if done_reason == "length":
+
+                    print(
+                        "[AI CLIENT] WARNING: "
+                        "Structured response reached "
+                        "its generation limit."
+                    )
 
             text = data.get(
                 "response",
@@ -136,6 +240,7 @@ def generate_local(
             )
 
             if not text or not text.strip():
+
                 raise Exception(
                     "Local model returned "
                     "an empty response."
@@ -147,6 +252,10 @@ def generate_local(
             )
 
             return text.strip()
+
+        # ==============================================
+        # TIMEOUT ERROR
+        # ==============================================
 
         except requests.exceptions.Timeout as e:
 
@@ -164,6 +273,10 @@ def generate_local(
                 f"{attempt + 1}/{retries} failed."
             )
 
+        # ==============================================
+        # CONNECTION ERROR
+        # ==============================================
+
         except requests.exceptions.ConnectionError as e:
 
             last_error = e
@@ -178,6 +291,10 @@ def generate_local(
                 "Make sure Ollama is running."
             )
 
+        # ==============================================
+        # HTTP ERROR
+        # ==============================================
+
         except requests.exceptions.HTTPError as e:
 
             last_error = e
@@ -186,6 +303,10 @@ def generate_local(
                 "[AI CLIENT] "
                 f"Ollama HTTP error: {e}"
             )
+
+        # ==============================================
+        # GENERAL ERROR
+        # ==============================================
 
         except Exception as e:
 
@@ -197,6 +318,7 @@ def generate_local(
             )
 
         # Retry only if another attempt is configured.
+
         if attempt < retries - 1:
 
             print(
@@ -322,12 +444,11 @@ def generate_story(
 
     Story Planner intentionally uses:
     - Qwen 2.5 3B
-    - smaller output
-    - smaller context
+    - Smaller output
+    - Smaller context
 
     This is important for CPU-only systems where
-    a 900-token / 4096-context generation can take
-    several minutes.
+    larger generations can take several minutes.
     """
 
     print(
